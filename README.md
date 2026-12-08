@@ -176,8 +176,8 @@ subzero/
 ├── routes/                   # Modular Flask Blueprint routes
 │   ├── scan.py               # Main dashboard, scan initiation, polling & cancel
 │   ├── batch.py              # Multi-domain batch queue with SSE streaming
-│   ├── advanced.py           # Permutations, nested engine, Shodan & AXFR
-│   ├── audit.py              # Dangling CNAME auditor & HTTP live prober
+│   ├── advanced.py           # Permutations, nested subzones & Shodan InternetDB
+│   ├── audit.py              # HTTP live prober, CNAME takeover & AXFR auditor
 │   ├── history.py            # Historical timeline & attack surface diffs
 │   ├── download.py           # Clean project ZIP bundle generator
 │   ├── export.py             # CSV, JSON, TXT, and Executive HTML exports
@@ -195,6 +195,8 @@ subzero/
 │   │   ├── asn_rdap.py       # Zero-key Team Cymru DNS ASN & ISO country enrichment
 │   │   ├── validation.py     # Catastrophic drop prevention & baseline migration guard
 │   │   ├── registry.py       # Catalog of 53 cloud/WAF providers & signatures
+│   │   ├── models.py         # Provider, provenance, evidence & classification models
+│   │   ├── config.py         # Environment-based runtime intelligence configuration
 │   │   └── data/             # Built-in Last-Known-Good baseline dataset
 │   ├── active_scanner.py     # Multi-threaded active DNS wordlist brute-forcer
 │   ├── axfr_auditor.py       # DNS Zone Transfer pre-flight auditor
@@ -221,13 +223,13 @@ subzero/
 ├── templates/                # Server-rendered HTML templates
 │   ├── index.html            # Main web dashboard interface
 │   └── report_template.html  # Exportable executive HTML report template
-├── tests/                    # 174 automated unit tests across 15 test modules (+ conftest.py)
-├── .github/                  # GitHub Actions CI matrix & issue/PR templates
-├── .agents/                  # Agent operational skill runbook
 ├── wordlists/                # Curated SecLists DNS brute-force dictionaries
 │   ├── subdomains_5000.txt   # Top 5,000 SecLists prefixes (recommended)
 │   ├── subdomains_10000.txt  # Extended 10,000 SecLists prefixes
 │   └── subdomains_20000.txt  # Deep 20,000 brute-force dictionary
+├── tests/                    # 174 automated unit tests across 15 test modules (+ conftest.py)
+├── .github/                  # GitHub Actions CI matrix & issue/PR templates
+├── .agents/                  # Agent operational skill runbook
 ├── app.py                    # Flask Web application & Blueprint coordinator
 ├── cli.py                    # CLI runner entrypoint
 ├── COMMANDS.md               # Complete CLI commands guide & cheat sheet
