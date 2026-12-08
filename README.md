@@ -26,29 +26,94 @@ SubZero is an open-source cybersecurity project maintained by the community. We 
 
 ---
 
+## 🗺️ Architecture & Flow Diagrams
+
+SubZero is a modular, decoupled cybersecurity reconnaissance platform combining passive OSINT, active DNS discovery, evidence-based WAF/Origin correlation, and dynamic CIDR threat intelligence.
+
+### 1. End-to-End Reconnaissance & Discovery Pipeline
+
+```mermaid
+flowchart TD
+    Entry["Web UI Dashboard / REST API / Terminal CLI"] --> PreFlight["Optional AXFR Zone Transfer Audit"]
+    Entry --> DiscoveryGrp
+
+    subgraph DiscoveryGrp["Concurrent Asset Discovery"]
+        OSINT["Passive OSINT (Subfinder, crt.sh, SSLMate, RapidDNS, HackerTarget, URLScan, etc.)"]
+        Active["Active DNS Brute-Force (Wildcard Catch-All Guard)"]
+        Permute["Permutations & Nested Sub-Zone Miner"]
+    end
+
+    DiscoveryGrp --> Normalize["Normalize, Deduplicate & Root-Scope Filter"]
+    Normalize --> MultiDNS["11 Tier-1 Public DNS Resolvers (Live / Dead / Wildcard)"]
+    MultiDNS --> IntelClassify["IP & CNAME Classification Engine"]
+    IntelClassify --> EnrichGrp
+
+    subgraph EnrichGrp["Automated Step 4 Intelligence Enrichment"]
+        TLSSAN["TLS SAN Scraper (Ports 443 & 8443)"]
+        OriginVerify["Origin Verifier (Host-Header WAF Bypass Test)"]
+        PTRSweep["PTR Subnet Sweep (/24 Origin Neighbor Lookup)"]
+        Shodan["Free Shodan InternetDB Lookup"]
+    end
+
+    EnrichGrp --> Audit["Live HTTP Service Prober & 74+ CNAME Takeover Auditor"]
+    Audit --> Outputs["SQLite History Diff + 3D Topology Graph + CSV / JSON / Shodan / HTML Reports"]
+```
+
+### 2. Multi-Signal WAF Detection & IP Intelligence Correlation Flow
+
+```mermaid
+flowchart TD
+    Target["Live Target Host & Resolved IP"] --> RedirectGuard{"Third-Party Redirect?"}
+    RedirectGuard -- "Yes" --> InitialHop["Inspect Initial Hop Headers Only"]
+    RedirectGuard -- "No" --> HttpInspect["Read 32KB Stream + Headers + Set-Cookie + Status"]
+
+    InitialHop --> HttpWAF["detect_waf_from_http (30+ WAF/CDNs, 200 Challenges, Stacked Layers)"]
+    HttpInspect --> HttpWAF
+
+    Target --> CnameSig["Strict CNAME Suffix Match"]
+    Target --> BucketDB["O(1) Bucketed CIDR Index (CDN_WAF_RANGES vs CLOUD_ORIGIN_RANGES)"]
+    Target --> Cymru["Zero-Key Team Cymru DNS TXT (ASN, AS Org & ISO Country Flag)"]
+
+    HttpWAF --> Correlate["CorrelationEngine Hierarchy: HTTP > CNAME > CIDR > ASN"]
+    CnameSig --> Correlate
+    BucketDB --> Correlate
+    Cymru --> Correlate
+
+    Correlate --> ConflictCheck{"CIDR vs ASN Mismatch?"}
+    ConflictCheck -- "Yes" --> FlagConflict["Flag Conflicting Telemetry"]
+    ConflictCheck -- "No" --> ClassifyOut{"Classification Output"}
+    FlagConflict --> ClassifyOut
+
+    ClassifyOut -- "Edge WAF / CDN" --> WAFResult["Confirm WAF (waf_provider, waf_confirmed, waf_layers, waf_confidence)"]
+    ClassifyOut -- "Hosting / Compute" --> OriginResult["Mark Direct Origin Candidate (Triggers Origin Verify & PTR Sweep)"]
+    ClassifyOut -- "Unlisted IP" --> UnknownResult["Unknown / Unclassified (Never Falsely Assumed Origin)"]
+```
+
+### 3. Server Startup Auto-Refresh & CIDR Change / Drop Protection
+
+```mermaid
+flowchart TD
+    Boot["Server Startup Daemon Thread (app.py) or CLI (--update-intel)"] --> Cooldown{"Checked Within Startup Cooldown?"}
+    Cooldown -- "Yes" --> SkipCheck["Skip Redundant Fetch & Log Cooldown Summary"]
+    Cooldown -- "No / Forced" --> FetchGrp
+
+    subgraph FetchGrp["Authoritative & BGP Feed Adapters"]
+        Official["Vendor JSON/API Feeds (Cloudflare, AWS, GCP Global vs Regional, Fastly, BunnyCDN, OCI)"]
+        Azure["Microsoft ServiceTags Dynamic Link Discovery (confirmation.aspx -> ServiceTags JSON)"]
+        RIPE["RIPEstat BGP Sync (Dedicated WAF/VPS ASNs Merged with LKG Baseline)"]
+    end
+
+    FetchGrp --> Validate{"sanitize_and_deduplicate + validate_dataset_change"}
+    Validate -- "Catastrophic Drop (>=50%) or Corrupted" --> Reject["Reject Update, Keep Last-Known-Good & Save Alert in last_diff"]
+    Validate -- "Valid (Baseline Migration Allowed)" --> Diff["Compute Exact +Added / -Dropped CIDRs"]
+
+    Diff --> Persist["Update Bucketed RAM Index + Save .runtime/intel_cache/dynamic_intelligence.json"]
+    Persist --> HotReload["Hot-Reload Across Running Workers (mtime Check) & Print Changelog"]
+```
+
+---
+
 ## 🌟 Modules & Features
-
-SubZero is a modular, decoupled cybersecurity reconnaissance platform featuring 9 integrated engines:
-
-```
-                      ┌─────────────────────────────────┐
-                      │    SubZero (Web UI & CLI)       │
-                      └────────────────┬────────────────┘
-                                       │
-         ┌───────────────┬─────────────┴─────────────┬───────────────┐
-         │               │                           │               │
-  ┌──────▼──────┐ ┌──────▼──────┐             ┌──────▼──────┐ ┌──────▼──────┐
-  │Single Recon │ │Permutations │             │Batch Scanner│ │CNAME Auditor│
-  │OSINT+Active │ │  & Mutation │             │ Multi-Domain│ │ Takeover    │
-  └──────┬──────┘ └──────┬──────┘             └──────┬──────┘ └──────┬──────┘
-         │               │                           │               │
-         └───────────────┴─────────────┬─────────────┴───────────────┘
-                                       │
-                      ┌────────────────▼────────────────┐
-                      │ 11-Tier Tier-1 Public Resolvers │
-                      │  Cloudflare, Google, OpenDNS... │
-                      └─────────────────────────────────┘
-```
 
 ### 1. 🎯 Single Domain Reconnaissance (Passive + Active)
 - **7 Passive OSINT Sources**: Subfinder, SSLMate CertSpotter, crt.sh, RapidDNS, HackerTarget, and OWASP Amass.
@@ -123,10 +188,12 @@ subzero/
 │   └── batch_manager.py      # Concurrent multi-domain batch execution engine
 ├── enumerator/               # Core reconnaissance & intelligence modules
 │   ├── intelligence/         # Dynamic WAF & Cloud intelligence engine
-│   │   ├── updater.py        # Upstream JSON feed synchronizer (ETag/conditional)
-│   │   ├── database.py       # Radix/Interval tree indexing 6,100+ subnets
-│   │   ├── validation.py     # Catastrophic drop prevention & feed sanity
-│   │   ├── registry.py       # Catalog of 45 cloud providers & signatures
+│   │   ├── updater.py        # Upstream JSON, ServiceTags & RIPEstat BGP synchronizer
+│   │   ├── database.py       # O(1) prefix-bucketed CIDR index with disk hot-reload
+│   │   ├── correlation.py    # Multi-signal HTTP/CNAME/CIDR/ASN correlation engine
+│   │   ├── asn_rdap.py       # Zero-key Team Cymru DNS ASN & ISO country enrichment
+│   │   ├── validation.py     # Catastrophic drop prevention & baseline migration guard
+│   │   ├── registry.py       # Catalog of 53 cloud/WAF providers & signatures
 │   │   └── data/             # Built-in Last-Known-Good baseline dataset
 │   ├── active_scanner.py     # Multi-threaded active DNS wordlist brute-forcer
 │   ├── axfr_auditor.py       # DNS Zone Transfer pre-flight auditor
@@ -152,7 +219,7 @@ subzero/
 ├── templates/                # Server-rendered HTML templates
 │   ├── index.html            # Main web dashboard interface
 │   └── report_template.html  # Exportable executive HTML report template
-├── tests/                    # Automated test suite (159 comprehensive unit tests)
+├── tests/                    # Automated test suite (174 comprehensive unit tests)
 ├── wordlists/                # Curated SecLists DNS brute-force dictionaries
 │   ├── subdomains_5000.txt   # Top 5,000 SecLists prefixes (recommended)
 │   ├── subdomains_10000.txt  # Extended 10,000 SecLists prefixes
@@ -311,7 +378,7 @@ subzero --check-network
 
 ## 🧪 Testing
 
-SubZero includes a comprehensive **159-test automated unit test suite** covering all engines, providers, resolvers, and blueprints:
+SubZero includes a comprehensive **174-test automated unit test suite** covering all engines, providers, resolvers, and blueprints:
 ```bash
 # Standard Python unittest (zero extra dependencies):
 python -m unittest discover -s tests -p "test_*.py"
@@ -319,7 +386,7 @@ python -m unittest discover -s tests -p "test_*.py"
 # Or with pytest:
 pytest tests/ -v
 ```
-All 159 tests validate provider error handling, multi-resolver logic, dynamic intelligence drop protection, and candidate generation rules.
+All 174 tests validate provider error handling, multi-resolver logic, dynamic intelligence drop protection, and candidate generation rules.
 
 ---
 
