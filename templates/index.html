@@ -2448,7 +2448,7 @@
 
     function downloadClientSideFallback(linkId) {
       const filtered = getFilteredExportResults();
-      const domainInput = document.getElementById('target');
+      const domainInput = document.getElementById('domain');
       const targetDomain = (domainInput && domainInput.value.trim()) || 'scan';
       const suffix = (currentStatusFilter && currentStatusFilter !== 'all') ? `_${currentStatusFilter}` : '';
 
@@ -3198,6 +3198,11 @@
       renderBatchLiveTable();
     }
 
+    function isBatchHostLive(item) {
+      if (!item) return false;
+      return item.is_live !== undefined ? Boolean(item.is_live) : Boolean(item.alive);
+    }
+
     function renderBatchLiveTable() {
       const tbody = document.getElementById('batch-live-tbody');
       tbody.innerHTML = '';
@@ -3205,8 +3210,9 @@
       const query = (document.getElementById('batch-live-search').value || '').trim().toLowerCase();
 
       const filtered = (batchLiveResults || []).filter(item => {
-        if (batchLiveFilterMode === 'live' && !item.alive) return false;
-        if (batchLiveFilterMode === 'dead' && item.alive) return false;
+        const itemLive = isBatchHostLive(item);
+        if (batchLiveFilterMode === 'live' && !itemLive) return false;
+        if (batchLiveFilterMode === 'dead' && itemLive) return false;
 
         if (query) {
           const h = (item.host || item.subdomain || '').toLowerCase();
@@ -3228,16 +3234,17 @@
       filtered.forEach((r, idx) => {
         const tr = document.createElement('tr');
         const host = r.host || r.subdomain || '';
-        const isLive = Boolean(r.alive);
+        const isLive = isBatchHostLive(r);
         const ips = r.ips || (r.ip ? [r.ip] : []);
         const primaryIp = ips[0] || '—';
         const cname = r.cname || '';
         const resolver = r.resolver || r.dns_resolver || (isLive ? 'Public DNS' : 'Dead across resolvers');
         const waf = r.waf_provider || '';
         const statusCode = r.status_code;
+        const liveLabel = statusCode ? statusCode : (r.dns_status === 'resolved' ? 'PORT CLOSED' : 'DNS');
 
         let statusBadge = isLive
-          ? `<span class="badge badge-dns-live" style="background:#052e16; color:#4ade80; border:1px solid #166534;">LIVE (${statusCode ? statusCode : 'DNS'})</span>`
+          ? `<span class="badge badge-dns-live" style="background:#052e16; color:#4ade80; border:1px solid #166534;">LIVE (${liveLabel})</span>`
           : `<span class="badge badge-dns-dead" style="background:#171717; color:#737373; border:1px solid #262626;">DEAD</span>`;
 
         let infraDetails = primaryIp;
@@ -3273,7 +3280,7 @@
     }
 
     async function copyBatchLiveDomains() {
-      const liveHosts = (batchLiveResults || []).filter(r => r.alive).map(r => r.host || r.subdomain);
+      const liveHosts = (batchLiveResults || []).filter(isBatchHostLive).map(r => r.host || r.subdomain);
       if (liveHosts.length === 0) {
         alert('No live domains found to copy.');
         return;
@@ -3293,7 +3300,7 @@
 
     async function copyBatchLiveIPs() {
       const ipSet = new Set();
-      (batchLiveResults || []).filter(r => r.alive).forEach(r => {
+      (batchLiveResults || []).filter(isBatchHostLive).forEach(r => {
         (r.ips || (r.ip ? [r.ip] : [])).forEach(ip => {
           if (ip && ip.trim()) ipSet.add(ip.trim());
         });
@@ -3317,7 +3324,7 @@
     }
 
     function exportBatchLiveTXT() {
-      const liveHosts = (batchLiveResults || []).filter(r => r.alive).map(r => r.host || r.subdomain);
+      const liveHosts = (batchLiveResults || []).filter(isBatchHostLive).map(r => r.host || r.subdomain);
       if (liveHosts.length === 0) {
         alert('No live domains to export.');
         return;
@@ -3334,7 +3341,7 @@
     }
 
     function exportBatchLiveCSV() {
-      const live = (batchLiveResults || []).filter(r => r.alive);
+      const live = (batchLiveResults || []).filter(isBatchHostLive);
       if (live.length === 0) {
         alert('No live domains to export.');
         return;
@@ -3362,7 +3369,7 @@
     }
 
     function exportBatchLiveJSON() {
-      const live = (batchLiveResults || []).filter(r => r.alive);
+      const live = (batchLiveResults || []).filter(isBatchHostLive);
       if (live.length === 0) {
         alert('No live domains to export.');
         return;
@@ -3379,7 +3386,7 @@
     }
 
     function sendLiveToProberTab() {
-      const liveHosts = (batchLiveResults || []).filter(r => r.alive).map(r => r.host || r.subdomain);
+      const liveHosts = (batchLiveResults || []).filter(isBatchHostLive).map(r => r.host || r.subdomain);
       if (liveHosts.length === 0) {
         alert('No live domains to probe.');
         return;
@@ -3849,26 +3856,6 @@
     /* ==========================================================================
        FRONT-PAGE CLEAN DRAWER & TELEMETRY CONTROLLERS
        ========================================================================== */
-    function toggleEngineDrawer() {
-      const drawer = document.getElementById('engine-drawer');
-      const arrow = document.getElementById('engine-drawer-arrow');
-      if (!drawer) return;
-      const isHidden = drawer.classList.contains('hidden');
-      if (isHidden) {
-        drawer.classList.remove('hidden');
-        if (arrow) arrow.textContent = '▲';
-      } else {
-        drawer.classList.add('hidden');
-        if (arrow) arrow.textContent = '▼';
-      }
-    }
-
-    function toggleTerminalBox() {
-      const box = document.getElementById('terminal-box');
-      if (!box) return;
-      box.classList.toggle('hidden');
-    }
-
     function updateQuickResolverLabel() {
       const select = document.getElementById('dns-resolver-target');
       const lbl = document.getElementById('quick-resolver-label');

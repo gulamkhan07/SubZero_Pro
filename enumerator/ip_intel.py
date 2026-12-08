@@ -7,6 +7,7 @@ subdomains and direct Origin server IPs (WAF bypass targets).
 __author__ = "SubZero Community"
 
 import ipaddress
+import re
 from functools import lru_cache
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -540,6 +541,12 @@ CNAME_WAF_SIGNATURES: List[Tuple[str, str, str]] = [
     ("Netlify Edge", "netlify", "netlify.app"),
     ("Netlify Edge", "netlify", "netlify.com"),
     ("BunnyCDN", "bunny", "b-cdn.net"),
+    ("StackPath WAF", "stackpath", "stackpathdns.com"),
+    ("StackPath WAF", "stackpath", "stackpathcdn.com"),
+    ("StackPath WAF", "stackpath", "hwcdn.net"),
+    ("Edgio WAF", "edgio", "edgecastcdn.net"),
+    ("Edgio WAF", "edgio", "edg.io"),
+    ("DDoS-Guard", "ddosguard", "ddos-guard.net"),
 
     # Alibaba Cloud CDN & WAF
     ("Alibaba Cloud CDN", "alibaba", "kunluncan.com"),
@@ -619,6 +626,14 @@ _BADGE_KEYWORDS: List[Tuple[str, str]] = [
     ("fortinet", "fortinet"), ("fortiweb", "fortinet"),
     ("radware", "radware"), ("fastly", "fastly"), ("sucuri", "sucuri"),
     ("vercel", "vercel"), ("netlify", "netlify"), ("bunny", "bunny"),
+    ("datadome", "datadome"),
+    ("perimeterx", "perimeterx"), ("human security", "perimeterx"),
+    ("modsecurity", "modsecurity"), ("mod_security", "modsecurity"), ("owasp", "modsecurity"),
+    ("wordfence", "wordfence"),
+    ("reblaze", "reblaze"),
+    ("stackpath", "stackpath"), ("highwinds", "stackpath"),
+    ("edgio", "edgio"), ("edgecast", "edgio"),
+    ("ddos-guard", "ddosguard"), ("ddosguard", "ddosguard"),
     ("alibaba", "alibaba"), ("aliyun", "alibaba"),
     ("tencent", "tencent"), ("qcloud", "tencent"),
     ("huawei", "huawei"), ("barracuda", "barracuda"),
@@ -634,6 +649,20 @@ _BADGE_KEYWORDS: List[Tuple[str, str]] = [
     ("g42", "g42"), ("core42", "g42"),
 ]
 
+_SET_COOKIE_NAME_RE = re.compile(r"(?:^|[;,\n\r]\s*)([A-Za-z0-9_.-]+)=")
+_F5_TS_COOKIE_RE = re.compile(r"^ts0[0-9a-f]{7,}(?:_\d+)?$")
+_FASTLY_CACHE_NODE_RE = re.compile(r"\bcache-[a-z]{3}\d+")
+
+
+def _extract_cookie_tokens(headers_lower: Dict[str, str]) -> set:
+    """Extracts lowercase cookie names from Set-Cookie plus header keys for direct-key compatibility."""
+    tokens = set(headers_lower.keys())
+    set_cookie = headers_lower.get("set-cookie", "")
+    if set_cookie:
+        for match in _SET_COOKIE_NAME_RE.finditer(set_cookie.lower()):
+            tokens.add(match.group(1))
+    return tokens
+
 
 def _badge_type_for_provider(name: str) -> str:
     """Maps provider name to its badge type using keyword matching."""
@@ -646,236 +675,276 @@ def _badge_type_for_provider(name: str) -> str:
 
 def detect_waf_from_http(headers: Optional[Dict[str, str]] = None, body: str = "", status_code: int = 0) -> Optional[Dict[str, Any]]:
     """
-    Detects WAF / Cloud Security platforms from HTTP response headers, status codes, and HTML body fingerprints.
-    Supports all 9 enterprise platforms: Cloudflare, AWS WAF, Azure WAF, Google Cloud Armor, Akamai,
-    F5, Imperva, Fortinet, and Radware.
+    Detects WAF / Cloud Security platforms from HTTP response headers, Set-Cookie tokens,
+    status codes, and HTML challenge/block fingerprints (preserving multi-layer hits).
     """
     h = {k.lower(): str(v) for k, v in (headers or {}).items()}
     server = h.get('server', '').lower()
+    via = h.get('via', '').lower()
     body_lower = (body or '').lower()
+    cookies = _extract_cookie_tokens(h)
     is_blocked = (status_code in (403, 406, 429, 503))
 
-    # 1. Akamai App & API Protector
-    if 'akamai-grn' in h or 'x-akamai-request-id' in h or 'x-akamai-session-info' in h or 'akamai' in server:
-        evidence = 'Akamai-GRN header' if 'akamai-grn' in h else f'Server: {h.get("server", "Akamai")}'
-        return {
-            'waf_provider': 'Akamai App & API Protector',
-            'badge_type': 'akamai',
-            'evidence': evidence,
-            'is_blocked': is_blocked or 'unauthorized request blocked' in body_lower or 'access denied' in body_lower
+    matches: List[Dict[str, Any]] = []
+    by_provider: Dict[str, Dict[str, Any]] = {}
+
+    def _add(provider: str, badge: str, evidence: str, blocked: bool = False, tier: int = 1) -> None:
+        existing = by_provider.get(provider)
+        if existing:
+            if evidence and evidence not in existing['evidences']:
+                existing['evidences'].append(evidence)
+            existing['is_blocked'] = existing['is_blocked'] or blocked
+            existing['tier'] = min(existing['tier'], tier)
+            return
+        entry = {
+            'waf_provider': provider,
+            'badge_type': badge,
+            'evidences': [evidence] if evidence else [],
+            'is_blocked': blocked,
+            'tier': tier,
         }
-    # NOTE: Akamai body-only fallback is handled in the unified body fingerprint section below
+        by_provider[provider] = entry
+        matches.append(entry)
+
+    # 1. Akamai App & API Protector
+    ak_cookies = any(c in ('ak_bmsc', 'bm_sz', '_abck', 'bm_mi', 'bm_sv') for c in cookies)
+    ak_hdrs = (
+        'akamai-grn' in h or 'x-akamai-request-id' in h or 'x-akamai-session-info' in h
+        or 'x-akamai-transformed' in h or 'x-check-cacheable' in h
+        or 'akamai' in server or 'akamaighost' in server
+    )
+    ak_block_body = (
+        'unauthorized request blocked' in body_lower
+        or ('reference #' in body_lower and 'access denied' in body_lower and ('edgesuite.net' in body_lower or 'akamai' in body_lower))
+    )
+    if ak_hdrs or ak_cookies or ak_block_body:
+        if 'akamai-grn' in h:
+            ev = 'Akamai-GRN header'
+        elif ak_cookies and not ak_hdrs and not ak_block_body:
+            ev = 'Akamai Bot Manager Set-Cookie'
+        elif ak_block_body and not ak_hdrs:
+            ev = 'Title: Unauthorized Request Blocked (Akamai signature)'
+        else:
+            ev = f'Server: {h.get("server", "Akamai")}'
+        ak_blocked = is_blocked or ak_block_body or 'access denied' in body_lower
+        _add('Akamai App & API Protector', 'akamai', ev, blocked=ak_blocked, tier=0 if ak_block_body else 1)
 
     # 2. Cloudflare WAF
-    if 'cf-ray' in h or 'cloudflare' in server or 'cf-cache-status' in h:
-        return {
-            'waf_provider': 'Cloudflare WAF',
-            'badge_type': 'cloudflare',
-            'evidence': 'cf-ray / Server: cloudflare',
-            'is_blocked': is_blocked or 'attention required! | cloudflare' in body_lower or 'cloudflare ray id' in body_lower
-        }
+    cf_hdrs = 'cf-ray' in h or 'cloudflare' in server or 'cf-cache-status' in h or 'cf-mitigated' in h or 'cf-chl-bypass' in h
+    cf_cookies = any(c in ('__cf_bm', 'cf_clearance', '__cflb', 'cf_ob_info', 'cf_use_ob') for c in cookies)
+    cf_challenge_body = (
+        'attention required! | cloudflare' in body_lower
+        or 'cf-browser-verification' in body_lower
+        or 'cloudflare ray id' in body_lower
+        or '_cf_chl_opt' in body_lower
+        or 'challenges.cloudflare.com' in body_lower
+        or ('just a moment...' in body_lower and 'cloudflare' in body_lower)
+    )
+    if cf_hdrs or cf_cookies or cf_challenge_body:
+        cf_mitigated = 'cf-mitigated' in h
+        ev = 'cf-mitigated header' if cf_mitigated else ('cf-ray / Server: cloudflare' if cf_hdrs else ('Cloudflare Bot/Clearance cookie' if cf_cookies else 'Cloudflare challenge page body'))
+        cf_blocked = is_blocked or cf_mitigated or cf_challenge_body
+        _add('Cloudflare WAF', 'cloudflare', ev, blocked=cf_blocked, tier=0 if (cf_mitigated or cf_challenge_body) else 1)
 
-    # 3. AWS WAF
-    if 'x-amz-cf-id' in h or 'x-amz-cf-pop' in h or 'awselb' in server or any(k.startswith('x-amz-waf-') for k in h):
-        return {
-            'waf_provider': 'AWS WAF',
-            'badge_type': 'aws',
-            'evidence': 'x-amz-cf-id / AWS WAF header',
-            'is_blocked': is_blocked or 'request blocked by aws waf' in body_lower
-        }
+    # 3. AWS WAF / CloudFront
+    aws_waf_action = h.get('x-amzn-waf-action', '').lower()
+    aws_waf_hdrs = 'x-amzn-waf-action' in h or any(k.startswith('x-amz-waf-') for k in h)
+    aws_waf_cookie = 'aws-waf-token' in cookies
+    aws_waf_body = (
+        'request blocked by aws waf' in body_lower
+        or 'captcha.awswaf.com' in body_lower
+        or 'awswafintegration' in body_lower
+    )
+    aws_cdn_sig = (
+        'x-amz-cf-id' in h or 'x-amz-cf-pop' in h or 'awselb' in server or 'cloudfront' in server
+        or 'cloudfront' in via or 'cloudfront' in h.get('x-cache', '').lower()
+        or any(c in ('awsalb', 'awsalbcors', 'awselb') for c in cookies)
+    )
+    if aws_waf_hdrs or aws_waf_cookie or aws_waf_body or aws_cdn_sig:
+        aws_tier = 0 if (aws_waf_hdrs or aws_waf_body) else (1 if aws_waf_cookie else 2)
+        ev = 'AWS WAF challenge/block' if (aws_waf_hdrs or aws_waf_body) else ('aws-waf-token cookie' if aws_waf_cookie else 'x-amz-cf-id / AWS WAF header')
+        aws_blocked = is_blocked or aws_waf_body or aws_waf_action in ('block', 'captcha', 'challenge')
+        _add('AWS WAF', 'aws', ev, blocked=aws_blocked, tier=aws_tier)
 
-    # 4. Microsoft Azure WAF
-    if 'x-azure-ref' in h or 'x-ms-ref' in h or 'azure' in server or 'application-gateway' in server:
-        return {
-            'waf_provider': 'Microsoft Azure WAF',
-            'badge_type': 'azure',
-            'evidence': 'x-azure-ref / Azure WAF header',
-            'is_blocked': is_blocked or 'azure front door' in body_lower
-        }
+    # 4. Microsoft Azure WAF / Front Door / Application Gateway
+    az_hdrs = (
+        'x-azure-ref' in h or 'x-ms-ref' in h or 'x-azure-fdid' in h
+        or 'x-fd-int-roxy-correlationid' in h or 'x-azure-requestchain' in h
+        or 'azure' in server or 'application-gateway' in server
+    )
+    az_cookies = any(c in ('applicationgatewayaffinity', 'applicationgatewayaffinitycors') for c in cookies)
+    az_body = ('azure front door' in body_lower and is_blocked) or 'microsoft-azure-application-gateway' in body_lower
+    if az_hdrs or az_cookies or az_body:
+        _add('Microsoft Azure WAF', 'azure', 'x-azure-ref / Azure WAF header', blocked=is_blocked or 'azure front door' in body_lower, tier=1)
 
     # 5. Google Cloud Armor
-    if 'via' in h and 'google' in h['via'].lower() and ('gse' in server or 'google frontend' in server or is_blocked):
-        return {
-            'waf_provider': 'Google Cloud Armor',
-            'badge_type': 'google',
-            'evidence': 'Via: 1.1 google / GSE',
-            'is_blocked': is_blocked or 'cloud armor' in body_lower
-        }
-    if 'server' in h and ('gse' in server or 'google frontend' in server) and is_blocked:
-        return {
-            'waf_provider': 'Google Cloud Armor',
-            'badge_type': 'google',
-            'evidence': 'Google Frontend 403 Security Policy',
-            'is_blocked': True
-        }
+    if ('google' in via and ('gse' in server or 'google frontend' in server or is_blocked)) or ('server' in h and ('gse' in server or 'google frontend' in server) and is_blocked):
+        ev = 'Via: 1.1 google / GSE' if 'via' in h else 'Google Frontend 403 Security Policy'
+        _add('Google Cloud Armor', 'google', ev, blocked=is_blocked or 'cloud armor' in body_lower, tier=1)
+    elif 'cloud armor' in body_lower and is_blocked:
+        _add('Google Cloud Armor', 'google', 'Google Cloud Armor block body', blocked=True, tier=0)
 
-    # 6. F5 Distributed Cloud WAF
-    if any(k.startswith('x-f5-') or k.startswith('x-shape-') for k in h) or 'bigip' in server or 'f5' in server or any('bigip' in v.lower() for v in h.values()):
-        return {
-            'waf_provider': 'F5 Distributed Cloud WAF',
-            'badge_type': 'f5',
-            'evidence': 'F5 / BigIP header',
-            'is_blocked': is_blocked or 'the requested url was rejected' in body_lower
-        }
+    # 6. F5 Distributed Cloud WAF / BIG-IP ASM
+    f5_hdrs = (
+        any(k.startswith('x-f5-') or k.startswith('x-shape-') for k in h)
+        or 'x-wa-info' in h or 'bigip' in server or 'f5' in server
+        or any('bigip' in v.lower() for v in h.values())
+    )
+    f5_cookies = any(
+        c.startswith('bigipserver') or c.startswith('f5avr') or c == 'f5_cspm' or bool(_F5_TS_COOKIE_RE.match(c))
+        for c in cookies
+    )
+    f5_body = 'the requested url was rejected' in body_lower and ('support id' in body_lower or is_blocked)
+    if f5_hdrs or f5_cookies or f5_body:
+        ev = 'F5 / BigIP header' if f5_hdrs else ('F5 BIG-IP / ASM Set-Cookie' if f5_cookies else 'F5 BIG-IP ASM block page')
+        _add('F5 Distributed Cloud WAF', 'f5', ev, blocked=is_blocked or 'the requested url was rejected' in body_lower, tier=0 if f5_body else 1)
 
-    # 7. Imperva WAF
-    if 'x-iinfo' in h or ('x-cdn' in h and 'incapsula' in h['x-cdn'].lower()):
-        return {
-            'waf_provider': 'Imperva WAF',
-            'badge_type': 'imperva',
-            'evidence': 'X-Iinfo / Incapsula header',
-            'is_blocked': is_blocked or 'incapsula incident id' in body_lower
-        }
+    # 7. Imperva WAF / Incapsula
+    imp_hdrs = 'x-iinfo' in h or ('x-cdn' in h and ('incapsula' in h['x-cdn'].lower() or 'imperva' in h['x-cdn'].lower())) or 'incapsula' in server
+    imp_cookies = any(c.startswith('incap_ses_') or c.startswith('visid_incap_') or c == 'reese84' or c.startswith('nlbi_') for c in cookies)
+    imp_body = 'incapsula incident id' in body_lower or '/_incapsula_resource' in body_lower
+    if imp_hdrs or imp_cookies or imp_body:
+        ev = 'X-Iinfo / Incapsula header' if imp_hdrs else ('Imperva Incapsula Set-Cookie' if imp_cookies else 'Imperva block page body')
+        _add('Imperva WAF', 'imperva', ev, blocked=is_blocked or imp_body, tier=0 if imp_body else 1)
 
     # 8. Fortinet FortiWeb
-    if 'fortiweb' in server or any('fortiwaf' in k or 'fortiwaf' in v.lower() for k, v in h.items()):
-        return {
-            'waf_provider': 'Fortinet FortiWeb',
-            'badge_type': 'fortinet',
-            'evidence': 'FortiWeb server / cookie header',
-            'is_blocked': is_blocked or 'fortiweb' in body_lower
-        }
+    forti_hdrs = 'fortiweb' in server or any('fortiwaf' in k or 'fortiwaf' in v.lower() for k, v in h.items())
+    forti_cookies = any(c.startswith('fortiwaf') for c in cookies)
+    forti_body = 'fortiweb' in body_lower and ('attack id' in body_lower or 'web page blocked' in body_lower or is_blocked)
+    if forti_hdrs or forti_cookies or forti_body:
+        _add('Fortinet FortiWeb', 'fortinet', 'FortiWeb server / cookie header', blocked=is_blocked or forti_body, tier=0 if forti_body else 1)
 
     # 9. Radware Cloud WAF
-    if any(k.startswith('x-rdwr-') or 'rdwr' in k for k in h) or 'radware' in server:
-        return {
-            'waf_provider': 'Radware Cloud WAF',
-            'badge_type': 'radware',
-            'evidence': 'X-RDWR header',
-            'is_blocked': is_blocked or 'unauthorized access - radware' in body_lower
-        }
+    rad_hdrs = any(k.startswith('x-rdwr-') or 'rdwr' in k for k in h) or 'radware' in server
+    rad_body = 'unauthorized access - radware' in body_lower or ('radware' in body_lower and 'case number' in body_lower)
+    if rad_hdrs or rad_body:
+        _add('Radware Cloud WAF', 'radware', 'X-RDWR header' if rad_hdrs else 'Radware block page body', blocked=is_blocked or rad_body, tier=0 if rad_body else 1)
 
-    # 10. Barracuda CloudGen WAF
-    if 'barra_counter_session' in h or 'bni__barracuda_lb_cookie' in h or 'bni_persistence' in h or 'barracuda' in server:
-        return {
-            'waf_provider': 'Barracuda WAF',
-            'badge_type': 'barracuda',
-            'evidence': 'Barracuda server / cookie header',
-            'is_blocked': is_blocked
-        }
+    # 10. DataDome Bot / WAF
+    dd_hdrs = 'x-datadome' in h or any(k.startswith('x-datadome-') for k in h) or 'datadome' in server
+    dd_cookies = 'datadome' in cookies
+    dd_body = 'geo.captcha-delivery.com' in body_lower or 'captcha-delivery.com' in body_lower
+    if dd_hdrs or dd_cookies or dd_body:
+        dd_blocked = is_blocked or dd_body or h.get('x-datadome', '').lower() in ('protected', 'blocked') and is_blocked
+        _add('DataDome WAF', 'datadome', 'DataDome header / cookie / captcha' if (dd_hdrs or dd_body) else 'datadome Set-Cookie', blocked=dd_blocked or dd_body, tier=0 if (dd_hdrs or dd_body) else 1)
 
-    # 11. Citrix NetScaler AppFirewall
-    if 'citrix_ns_id' in h or any(k.startswith('ns_af') for k in h) or any('nsc_' in k for k in h) or 'netscaler' in server:
-        return {
-            'waf_provider': 'Citrix NetScaler AppFirewall',
-            'badge_type': 'citrix',
-            'evidence': 'NetScaler cookie / server header',
-            'is_blocked': is_blocked
-        }
+    # 11. PerimeterX / HUMAN Security
+    px_hdrs = 'x-px' in h or any(k.startswith('x-px-') for k in h)
+    px_cookies = any(c in ('_px', '_px2', '_px3', '_pxhd', '_pxvid', '_pxff_fp', '_pxde') for c in cookies)
+    px_body = 'px-captcha' in body_lower or ('perimeterx' in body_lower and ('access to this page has been denied' in body_lower or is_blocked))
+    if px_hdrs or px_cookies or px_body:
+        _add('PerimeterX WAF', 'perimeterx', 'PerimeterX / HUMAN header, cookie or captcha', blocked=is_blocked or 'px-captcha' in body_lower or 'access to this page has been denied' in body_lower, tier=0 if px_body else 1)
 
-    # 12. Alibaba Cloud WAF / CDN
+    # 12. Sucuri WAF
+    suc_hdrs = 'x-sucuri-id' in h or 'x-sucuri-cache' in h or 'x-sucuri-block' in h or 'sucuri' in server
+    suc_body = 'sucuri website firewall' in body_lower or 'cloudproxy@sucuri.net' in body_lower
+    if suc_hdrs or suc_body:
+        _add('Sucuri WAF', 'sucuri', 'X-Sucuri header / CloudProxy signature', blocked=is_blocked or 'x-sucuri-block' in h or suc_body, tier=0 if ('x-sucuri-block' in h or suc_body) else 1)
+
+    # 13. Wordfence WAF
+    wf_hdr = 'x-wordfence-blocked' in h or 'wordfence' in server
+    wf_body = 'generated by wordfence' in body_lower or ('your access to this site has been limited' in body_lower and 'wordfence' in body_lower)
+    if wf_hdr or wf_body:
+        _add('Wordfence WAF', 'wordfence', 'Wordfence block page / header', blocked=is_blocked or wf_body or 'x-wordfence-blocked' in h, tier=0)
+
+    # 14. ModSecurity / OWASP CRS
+    modsec_hdr = 'mod_security' in server or 'modsecurity' in server or 'mod_security' in h.get('x-powered-by', '').lower()
+    modsec_body = ('mod_security' in body_lower or 'modsecurity' in body_lower) and is_blocked
+    if modsec_hdr or modsec_body:
+        _add('ModSecurity WAF', 'modsecurity', 'ModSecurity / OWASP CRS signature', blocked=is_blocked or modsec_body, tier=0)
+
+    # 15. Reblaze WAF
+    rbz_hdr = 'reblaze' in server or 'rbz-id' in h or any(k.startswith('x-rbz') for k in h)
+    rbz_cookie = 'rbzid' in cookies or 'rbzsessionid' in cookies
+    if rbz_hdr or rbz_cookie:
+        _add('Reblaze WAF', 'reblaze', 'Reblaze header / rbzid cookie', blocked=is_blocked, tier=1)
+
+    # 16. Barracuda CloudGen WAF
+    if any(c in ('barra_counter_session', 'bni__barracuda_lb_cookie', 'bni_persistence') for c in cookies) or 'barracuda' in server:
+        _add('Barracuda WAF', 'barracuda', 'Barracuda server / cookie header', blocked=is_blocked, tier=1)
+
+    # 17. Citrix NetScaler AppFirewall
+    if 'citrix_ns_id' in cookies or any(c.startswith('ns_af') or 'nsc_' in c for c in cookies) or 'netscaler' in server:
+        _add('Citrix NetScaler AppFirewall', 'citrix', 'NetScaler cookie / server header', blocked=is_blocked, tier=1)
+
+    # 18. StackPath WAF / Highwinds
+    sp_hdrs = 'x-sp-url' in h or 'stackpath' in server or 'highwinds' in server or ('x-hw' in h and 'stackpath' in body_lower)
+    sp_body = 'you are being blocked by stackpath' in body_lower or ('stackpath' in body_lower and 'website owner' in body_lower and is_blocked)
+    if sp_hdrs or sp_body:
+        _add('StackPath WAF', 'stackpath', 'StackPath / Highwinds header or block body', blocked=is_blocked or sp_body, tier=0 if sp_body else 1)
+
+    # 19. Edgio / Edgecast WAF
+    if server.startswith(('ecacc', 'ecs (', 'ecd (')) or 'x-ec-custom-error' in h or 'edgio' in server:
+        _add('Edgio WAF', 'edgio', f'Edgio / Edgecast Server: {h.get("server", "Edgecast")}', blocked=is_blocked, tier=1)
+
+    # 20. DDoS-Guard
+    ddg_cookie = any(c in ('__ddg1_', '__ddg2_', '__ddg5_', '__ddg8_', '__ddg9_', '__ddgid_', '__ddgmark_') for c in cookies)
+    if 'ddos-guard' in server or ddg_cookie:
+        _add('DDoS-Guard', 'ddosguard', 'DDoS-Guard server / __ddg cookie', blocked=is_blocked, tier=1)
+
+    # 21. Fastly CDN
+    fastly_served_by = 'x-served-by' in h and bool(_FASTLY_CACHE_NODE_RE.search(h['x-served-by'].lower())) and 'x-timer' in h
+    if 'x-fastly-request-id' in h or 'fastly-debug-digest' in h or 'fastly-io-info' in h or 'fastly' in server or fastly_served_by:
+        _add('Fastly CDN', 'fastly', 'Fastly x-served-by / x-fastly-request-id', blocked=is_blocked, tier=2)
+
+    # 22. Vercel Edge
+    if 'x-vercel-id' in h or 'x-vercel-cache' in h or 'vercel' in server:
+        _add('Vercel Edge', 'vercel', 'x-vercel-id / Vercel Edge header', blocked=is_blocked, tier=2)
+
+    # 23. Netlify Edge
+    if 'x-nf-request-id' in h or 'netlify' in server:
+        _add('Netlify Edge', 'netlify', 'x-nf-request-id / Netlify Edge header', blocked=is_blocked, tier=2)
+
+    # 24. BunnyCDN
+    if ('cdn-requestid' in h and 'cdn-pullzone' in h) or 'bunnycdn' in server:
+        _add('BunnyCDN', 'bunny', 'BunnyCDN header / Server', blocked=is_blocked, tier=2)
+
+    # 25. Regional & Enterprise Cloud WAFs (Alibaba, Tencent, Huawei, ArvanCloud, UAE/Global)
     if 'eagleeye-traceid' in h or 'ali-swift-global-savetime' in h or 's-w-a-f' in h or 'x-alicdn-da-status' in h or 'alicdn' in server or 'aliyun' in server:
-        return {
-            'waf_provider': 'Alibaba Cloud WAF',
-            'badge_type': 'alibaba',
-            'evidence': 'Alibaba Cloud / EagleEye / Aliyun header',
-            'is_blocked': is_blocked
-        }
+        _add('Alibaba Cloud WAF', 'alibaba', 'Alibaba Cloud / EagleEye / Aliyun header', blocked=is_blocked, tier=1)
 
-    # 13. Tencent Cloud CDN / WAF
     if 'x-dau-tcdn' in h or 'x-tc-sec-status' in h or 'tencent' in server or 'tcdn' in server:
-        return {
-            'waf_provider': 'Tencent Cloud CDN',
-            'badge_type': 'tencent',
-            'evidence': 'Tencent Cloud TCDN header / Server',
-            'is_blocked': is_blocked
-        }
+        _add('Tencent Cloud CDN', 'tencent', 'Tencent Cloud TCDN header / Server', blocked=is_blocked, tier=1)
 
-    # 14. Huawei Cloud WAF / CDN
     if 'hws-trace-id' in h or 'x-hws-trace-id' in h or 'huaweicloud' in server:
-        return {
-            'waf_provider': 'Huawei Cloud WAF',
-            'badge_type': 'huawei',
-            'evidence': 'Huawei Cloud HWS trace header',
-            'is_blocked': is_blocked
-        }
+        _add('Huawei Cloud WAF', 'huawei', 'Huawei Cloud HWS trace header', blocked=is_blocked, tier=1)
 
-    # 15. ArvanCloud CDN / WAF
-    if 'ar-poweredby' in h or 'ar-request-id' in h or 'arvancloud' in server or ('via' in h and 'arvan' in h['via'].lower()):
-        return {
-            'waf_provider': 'ArvanCloud CDN',
-            'badge_type': 'arvancloud',
-            'evidence': 'ArvanCloud header',
-            'is_blocked': is_blocked
-        }
+    if 'ar-poweredby' in h or 'ar-request-id' in h or 'ar-sid' in h or 'arvancloud' in server or ('arvan' in via):
+        _add('ArvanCloud CDN', 'arvancloud', 'ArvanCloud header', blocked=is_blocked, tier=1)
 
-    # 16. Check Point CloudGuard AppSec / WAF (Dubai / UAE Banking & Govt)
     if 'x-cp-appsec' in h or any(k.startswith('x-chkp') for k in h) or 'checkpoint' in server or 'chkp' in server:
-        return {
-            'waf_provider': 'Check Point CloudGuard WAF',
-            'badge_type': 'checkpoint',
-            'evidence': 'Check Point / CloudGuard header or Server',
-            'is_blocked': is_blocked
-        }
+        _add('Check Point CloudGuard WAF', 'checkpoint', 'Check Point / CloudGuard header or Server', blocked=is_blocked, tier=1)
 
-    # 17. Palo Alto Networks Prisma Cloud / WAF
-    if any(k.startswith('x-pan-') for k in h) or any(k.startswith('x-prisma-') for k in h) or 'paloalto' in server:
-        return {
-            'waf_provider': 'Palo Alto Prisma WAF',
-            'badge_type': 'paloalto',
-            'evidence': 'Palo Alto / Prisma header',
-            'is_blocked': is_blocked
-        }
+    if any(k.startswith('x-pan-') or k.startswith('x-prisma-') for k in h) or 'paloalto' in server:
+        _add('Palo Alto Prisma WAF', 'paloalto', 'Palo Alto / Prisma header', blocked=is_blocked, tier=1)
 
-    # 18. AppTrana / Indusface WAF (UAE / Middle East Popular)
-    if any(k.startswith('x-indusface') for k in h) or any(k.startswith('x-apptrana') for k in h) or 'indusface' in server or 'apptrana' in server:
-        return {
-            'waf_provider': 'AppTrana WAF (Indusface)',
-            'badge_type': 'apptrana',
-            'evidence': 'AppTrana / Indusface header or Server',
-            'is_blocked': is_blocked
-        }
+    if any(k.startswith('x-indusface') or k.startswith('x-apptrana') for k in h) or 'indusface' in server or 'apptrana' in server:
+        _add('AppTrana WAF (Indusface)', 'apptrana', 'AppTrana / Indusface header or Server', blocked=is_blocked, tier=1)
 
-    # 19. Wallarm API & Cloud WAF (Dubai DIFC / Fintech)
     if any(k.startswith('x-wallarm') for k in h) or 'wallarm' in server:
-        return {
-            'waf_provider': 'Wallarm WAF',
-            'badge_type': 'wallarm',
-            'evidence': 'Wallarm header or Server',
-            'is_blocked': is_blocked
-        }
+        _add('Wallarm WAF', 'wallarm', 'Wallarm header or Server', blocked=is_blocked, tier=1)
 
-    # 20. Help AG / e& Managed WAF (UAE)
     if 'helpag' in server or any('helpag' in k for k in h) or 'eand' in server:
-        return {
-            'waf_provider': 'Help AG / e& Managed WAF (UAE)',
-            'badge_type': 'helpag',
-            'evidence': 'Help AG / e& Enterprise header',
-            'is_blocked': is_blocked
-        }
+        _add('Help AG / e& Managed WAF (UAE)', 'helpag', 'Help AG / e& Enterprise header', blocked=is_blocked, tier=1)
 
-    # Body fingerprint fallbacks for blocked statuses
-    if is_blocked:
-        if 'unauthorized request blocked' in body_lower:
-            return {
-                'waf_provider': 'Akamai App & API Protector',
-                'badge_type': 'akamai',
-                'evidence': 'Title: Unauthorized Request Blocked (Akamai signature)',
-                'is_blocked': True
-            }
-        if 'attention required! | cloudflare' in body_lower or 'cf-browser-verification' in body_lower:
-            return {
-                'waf_provider': 'Cloudflare WAF',
-                'badge_type': 'cloudflare',
-                'evidence': 'Cloudflare challenge page body',
-                'is_blocked': True
-            }
-        if 'request blocked by aws waf' in body_lower:
-            return {
-                'waf_provider': 'AWS WAF',
-                'badge_type': 'aws',
-                'evidence': 'AWS WAF block message body',
-                'is_blocked': True
-            }
-        if 'incapsula incident id' in body_lower:
-            return {
-                'waf_provider': 'Imperva WAF',
-                'badge_type': 'imperva',
-                'evidence': 'Imperva block page body',
-                'is_blocked': True
-            }
+    if not matches:
+        return None
 
-    return None
+    # Sort stably by detection strength (tier 0 active block/mitigation > tier 1 WAF header/cookie > tier 2 CDN presence)
+    matches.sort(key=lambda m: m['tier'])
+    primary = matches[0]
+    layers = [m['waf_provider'] for m in matches]
+    evidence_str = " | ".join(primary['evidences'])
+    if len(layers) > 1:
+        evidence_str = f"{evidence_str} | Stacked: {', '.join(layers[1:])}"
+
+    return {
+        'waf_provider': primary['waf_provider'],
+        'badge_type': primary['badge_type'],
+        'evidence': evidence_str,
+        'is_blocked': any(m['is_blocked'] for m in matches),
+        'layers': layers,
+    }
 
 
 def classify_cname(cname_str: str) -> Optional[Dict[str, Any]]:
@@ -1052,7 +1121,7 @@ def _match_ip_range(ip_clean: str) -> Tuple[str, bool, bool, str, str]:
     return ("Unknown", False, False, "unknown", "Unknown / Unclassified")
 
 
-def classify_ip(ip_str: str) -> Dict[str, Any]:
+def classify_ip(ip_str: str, live_asn: Optional[bool] = None) -> Dict[str, Any]:
     """
     Analyzes an IPv4 or IPv6 string and determines whether it belongs to a
     CDN/WAF service or is a Direct Origin IP, enriched with GeoIP location.
@@ -1075,8 +1144,14 @@ def classify_ip(ip_str: str) -> Dict[str, Any]:
             "country_name": "Unknown", "country_code": "", "country_flag": "🌐"
         }
 
-    single_res = GLOBAL_CORRELATION_ENGINE.classify_single_ip(ip_clean)
+    single_res = GLOBAL_CORRELATION_ENGINE.classify_single_ip(ip_clean, live_asn=live_asn)
     geo_name, geo_code, geo_flag = _geo_lookup(ip_clean)
+    if geo_name == "Global" and single_res.country_code:
+        geo_name, geo_code, geo_flag = (
+            single_res.country_name,
+            single_res.country_code,
+            single_res.country_flag,
+        )
 
     return {
         "ip": ip_clean,
@@ -1099,10 +1174,12 @@ def classify_ip(ip_str: str) -> Dict[str, Any]:
     }
 
 
-def classify_ips(ip_list: List[str], cname: str = "") -> Dict[str, Any]:
+def classify_ips(ip_list: List[str], cname: str = "", live_asn: Optional[bool] = None) -> Dict[str, Any]:
     """
     Classifies a list of IPs (and optional CNAME) for a subdomain and returns summary intel.
     Every resolved IP is independently classified (Phase 14).
     If a CNAME indicates a CDN/WAF provider, it takes precedence or augments the detection.
     """
-    return GLOBAL_CORRELATION_ENGINE.classify_ips_multi(ip_list, cname_str=cname, get_geo_func=get_ip_geo)
+    return GLOBAL_CORRELATION_ENGINE.classify_ips_multi(
+        ip_list, cname_str=cname, get_geo_func=get_ip_geo, live_asn=live_asn
+    )

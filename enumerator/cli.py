@@ -270,6 +270,8 @@ def run_cli_scan(
                 errors.append(f"active-dns: {exc}")
                 log_error(f"Active DNS brute-forcing encountered an error: {exc}", silent)
 
+    dns_records: Dict[str, Dict[str, Any]] = {}
+
     # 5. Permutations (if requested)
     if run_permutations and found_by:
         log_info("Generating dynamic permutations and mutations on discovered subdomains...", silent)
@@ -300,15 +302,16 @@ def run_cli_scan(
             errors.append(f"permutations: {exc}")
 
     # DNS Resolution Validation (if requested)
-    dns_records: Dict[str, Dict[str, Any]] = {}
     if (resolve_dns or tls_san or ptr_sweep) and found_by:
-        res_label = selected_resolver.upper() if selected_resolver != 'all' else 'Tier-1 Multi-Resolvers'
-        log_info(f"Resolving {len(found_by)} subdomains via {res_label}...", silent)
-        with ThreadPoolExecutor(max_workers=60) as pool:
-            futures = {pool.submit(check_domain_multi_resolver, host, selected_resolver): host for host in found_by}
-            for future in as_completed(futures):
-                host = futures[future]
-                dns_records[host] = future.result()
+        hosts_to_resolve = [host for host in found_by if host not in dns_records]
+        if hosts_to_resolve:
+            res_label = selected_resolver.upper() if selected_resolver != 'all' else 'Tier-1 Multi-Resolvers'
+            log_info(f"Resolving {len(hosts_to_resolve)} subdomains via {res_label}...", silent)
+            with ThreadPoolExecutor(max_workers=60) as pool:
+                futures = {pool.submit(check_domain_multi_resolver, host, selected_resolver): host for host in hosts_to_resolve}
+                for future in as_completed(futures):
+                    host = futures[future]
+                    dns_records[host] = future.result()
 
     # Direct TLS SAN Certificate Scraping (if requested)
     if tls_san and dns_records:
@@ -750,11 +753,12 @@ def run_interactive_wizard():
     DEFAULT_PASSIVE_TOOLS = list(DEFAULT_PASSIVE_PROVIDERS)
 
     # 2. Tool / Engine Selection
+    amass_idx = len(DEFAULT_PASSIVE_TOOLS) + 1
     print(f"\n{Colors.BOLD}{Colors.CYAN}[?] Default Passive Recon Tools (Enabled):{Colors.RESET}")
     for i, t in enumerate(DEFAULT_PASSIVE_TOOLS, 1):
         meta = PROVIDER_META.get(t, {})
-        print(f"  [{i}] {t:<14} [{Colors.GREEN}ON{Colors.RESET}] - {meta.get('desc', '')}")
-    print(f"  [8] {'amass':<14} [{Colors.YELLOW}SEPARATE / OFF by default{Colors.RESET}] - OWASP Amass deep scanner")
+        print(f"  [{i:<2}] {t:<16} [{Colors.GREEN}ON{Colors.RESET}] - {meta.get('desc', '')}")
+    print(f"  [{amass_idx:<2}] {'amass':<16} [{Colors.YELLOW}SEPARATE / OFF by default{Colors.RESET}] - OWASP Amass deep scanner")
 
     print(f"\n{Colors.BOLD}[?] Kisi tool ko remove / band karna hai?{Colors.RESET}")
     print("    • Tool ka naam ya number likhein jise nahi chalana (e.g. 'urlscan, hackertarget' ya '1,7')")
@@ -762,7 +766,7 @@ def run_interactive_wizard():
     exclude_input = input(f"{Colors.BOLD}{Colors.CYAN}Remove tools (optional): {Colors.RESET}").strip().lower()
 
     tool_number_map = {str(i): name for i, name in enumerate(DEFAULT_PASSIVE_TOOLS, 1)}
-    tool_number_map['8'] = 'amass'
+    tool_number_map[str(amass_idx)] = 'amass'
 
     excluded_tools = set()
     if exclude_input and exclude_input != 'none':
@@ -936,6 +940,13 @@ def main(argv=None):
         v4_count = len(GLOBAL_DATABASE._ipv4_entries)
         v6_count = len(GLOBAL_DATABASE._ipv6_entries)
         log_info(f"Intelligence Database: ACTIVE | Cataloged Providers: {total_p} | Indexed Subnets: {v4_count} IPv4, {v6_count} IPv6", silent=False)
+        for pname, ds in GLOBAL_DATABASE.providers.items():
+            diff = getattr(ds, 'last_diff', {}) or {}
+            if diff.get('status') == 'rejected':
+                log_warn(f"  * {pname}: LAST UPDATE REJECTED ({diff.get('reason', 'validation failed')})", silent=False)
+            elif diff.get('added_count') or diff.get('removed_count'):
+                rem_preview = f" [dropped: {', '.join(diff.get('removed', [])[:3])}]" if diff.get('removed_count') else ''
+                log_info(f"  * {pname}: last diff +{diff.get('added_count', 0)} / -{diff.get('removed_count', 0)} CIDRs{rem_preview}", silent=False)
         sys.exit(0)
 
     if args.update_intel:
@@ -944,7 +955,15 @@ def main(argv=None):
         log_info("Refreshing dynamic provider intelligence feeds...", silent=False)
         res = GLOBAL_UPDATER.update_all(force=True)
         updated_count = sum(1 for r in res.values() if r.get('status') == 'updated')
-        log_success(f"Dynamic intelligence update complete: {updated_count} provider(s) refreshed.", silent=False)
+        unchanged_count = sum(1 for r in res.values() if r.get('status') == 'unchanged')
+        rejected_list = [r for r in res.values() if r.get('status') == 'rejected']
+        log_success(f"Dynamic intelligence update complete: {updated_count} refreshed, {unchanged_count} unchanged.", silent=False)
+        for r in res.values():
+            if r.get('status') == 'updated' and (r.get('added_count') or r.get('removed_count')):
+                rem_preview = f" | dropped: {', '.join(r.get('removed', [])[:5])}" if r.get('removed_count') else ''
+                log_info(f"  * {r.get('provider')}: +{r.get('added_count', 0)} added / -{r.get('removed_count', 0)} dropped (total={r.get('total_cidrs', 0)}){rem_preview}", silent=False)
+        for rej in rejected_list:
+            log_warn(f"  * REJECTED {rej.get('provider')}: {rej.get('reason') or rej.get('message')}", silent=False)
         sys.exit(0)
 
     # Source listing
@@ -1048,7 +1067,7 @@ def main(argv=None):
             active_dns=args.active,
             wordlist_size=args.wordlist,
             active_threads=args.threads,
-            resolve_dns=args.resolve or args.only_resolved or args.tls_san or args.ptr_sweep,
+            resolve_dns=args.resolve or args.only_resolved or args.tls_san or args.ptr_sweep or args.ip_intel or args.verify_origin,
             selected_resolver=args.resolver,
             audit_cnames=args.cname,
             probe_http=args.probe,

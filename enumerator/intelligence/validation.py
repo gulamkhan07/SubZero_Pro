@@ -55,10 +55,12 @@ def validate_dataset_change(
     allow_empty: bool = False,
     max_drop_ratio: float = 0.5,
     max_growth_multiplier: float = 10.0,
+    is_baseline_migration: bool = False,
 ) -> Tuple[bool, str]:
     """
     Validates the change between previous known-good CIDRs and the new dataset.
     Detects catastrophic drops (e.g., 30 down to 2) and unreasonable spikes.
+    Allows one-time expansion when migrating from small bundled baseline seeds to full feeds.
     Returns (is_valid, reason).
     """
     if not new_cidrs and not allow_empty:
@@ -82,8 +84,8 @@ def validate_dataset_change(
         logger.warning(f"[INTEL] {msg}")
         return False, msg
 
-    # Unreasonable massive explosion detection (e.g. malformed data generating 100x CIDRs)
-    if prev_count >= 5 and new_count > int(prev_count * max_growth_multiplier):
+    # Unreasonable massive explosion detection (skip ceiling during baseline -> official feed migration)
+    if prev_count >= 5 and not is_baseline_migration and new_count > int(prev_count * max_growth_multiplier):
         msg = (
             f"Suspicious catastrophic expansion for {provider_name}: "
             f"previous={prev_count} CIDRs, new={new_count} CIDRs (> {int(max_growth_multiplier)}x). "

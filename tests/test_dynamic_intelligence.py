@@ -93,9 +93,17 @@ class TestIntelligenceUpdater(unittest.TestCase):
     """Dynamic updater tests with mocked HTTP responses."""
 
     def setUp(self):
-        self.db = IntelligenceDatabase()
+        import shutil
+        import tempfile
+        self._tmp_cache = tempfile.mkdtemp()
+        self._shutil = shutil
+        cfg = IntelligenceConfig(cache_dir=self._tmp_cache)
+        self.db = IntelligenceDatabase(config=cfg)
         self.mock_session = Mock()
-        self.updater = IntelligenceUpdater(db=self.db, session=self.mock_session)
+        self.updater = IntelligenceUpdater(db=self.db, config=cfg, session=self.mock_session)
+
+    def tearDown(self):
+        self._shutil.rmtree(self._tmp_cache, ignore_errors=True)
 
     def test_cloudflare_feed_update_success(self):
         # Mock successful Cloudflare official API response
@@ -359,6 +367,314 @@ class TestHttpProberIntegration(unittest.TestCase):
         # Test that _resolve_host_ip handles IPv6 addresses or fails gracefully without exception
         res = _resolve_host_ip("ipv6.google.com")
         self.assertIsInstance(res, str)
+
+    @patch("enumerator.intelligence.asn_rdap.dns.resolver.Resolver")
+    def test_team_cymru_asn_dns_lookup_and_guards(self, mock_resolver_cls):
+        mock_resolver = mock_resolver_cls.return_value
+
+        def fake_resolve(qname, rdtype):
+            rdata = Mock()
+            if qname.endswith(".origin.asn.cymru.com") or qname.endswith(".origin6.asn.cymru.com"):
+                rdata.strings = [b"13335 | 203.10.0.0/16 | US | arin | 2020-01-01"]
+                return [rdata]
+            if qname == "AS13335.asn.cymru.com":
+                rdata.strings = [b"13335 | US | arin | 2010-07-14 | CLOUDFLARENET, US"]
+                return [rdata]
+            raise Exception("NXDOMAIN")
+
+        mock_resolver.resolve.side_effect = fake_resolve
+        svc = AsnRdapService(config=IntelligenceConfig(enable_live_updates=True, enable_rdap_enrichment=False))
+
+        # Private and RFC 5737 TEST-NET IPs must never issue external Cymru DNS queries
+        self.assertEqual(svc.lookup_ip_intel("10.0.0.1")["status"], "unavailable")
+        self.assertEqual(svc.lookup_ip_intel("198.51.100.5")["status"], "unavailable")
+        mock_resolver.resolve.assert_not_called()
+
+        # Public IPv4 lookup
+        v4_res = svc.lookup_ip_intel("203.10.20.30")
+        self.assertEqual(v4_res["status"], "enriched")
+        self.assertEqual(v4_res["asn"], 13335)
+        self.assertEqual(v4_res["asn_org"], "CLOUDFLARENET, US")
+        self.assertIn("Cloudflare WAF", v4_res["asn_providers"])
+
+        # Public IPv6 lookup uses origin6.asn.cymru.com
+        v6_res = svc.lookup_ip_intel("2606:4700:4700::1111")
+        self.assertEqual(v6_res["asn"], 13335)
+        qnames = [call.args[0] for call in mock_resolver.resolve.call_args_list]
+        self.assertTrue(any(q.endswith(".origin6.asn.cymru.com") for q in qnames))
+
+    def test_azure_servicetags_discovery_and_parsing(self):
+        import shutil
+        import tempfile
+        tmp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp_dir, True)
+        cfg = IntelligenceConfig(cache_dir=tmp_dir)
+        db = IntelligenceDatabase(config=cfg)
+        mock_session = Mock()
+        updater = IntelligenceUpdater(db=db, config=cfg, session=mock_session)
+
+        html_resp = Mock()
+        html_resp.status_code = 200
+        html_resp.text = '<a href="https://download.microsoft.com/download/7/1/D/ABC/ServiceTags_Public_20260406.json">Download</a>'
+
+        waf_prefixes = [f"147.243.{i}.0/24" for i in range(12)]
+        appgw_prefixes = [f"20.40.{i}.0/24" for i in range(4)]
+        cloud_prefixes = [f"13.{64 + i}.0.0/16" for i in range(6)]
+        json_resp = Mock()
+        json_resp.status_code = 200
+        json_resp.headers = {"ETag": '"az-410"'}
+        json_resp.json.return_value = {
+            "changeNumber": 410,
+            "values": [
+                {"name": "AzureFrontDoor.Frontend", "properties": {"addressPrefixes": waf_prefixes}},
+                {"name": "ApplicationGateway", "properties": {"addressPrefixes": appgw_prefixes}},
+                {"name": "AzureCloud", "properties": {"addressPrefixes": cloud_prefixes}},
+            ],
+        }
+        mock_session.get.side_effect = [html_resp, json_resp, html_resp, json_resp]
+
+        res_waf = updater.update_provider("Microsoft Azure WAF", force=True)
+        self.assertEqual(res_waf["status"], "updated")
+        self.assertEqual(res_waf["total_cidrs"], 16)
+        self.assertEqual(db.providers["Microsoft Azure WAF"].version, "410")
+        self.assertIn("147.243.0.0/24", db.providers["Microsoft Azure WAF"].ipv4)
+
+        res_cloud = updater.update_provider("Microsoft Azure", force=True)
+        self.assertEqual(res_cloud["status"], "updated")
+        self.assertEqual(res_cloud["total_cidrs"], 6)
+        self.assertIn("13.64.0.0/16", db.providers["Microsoft Azure"].ipv4)
+
+    @patch("enumerator.intelligence.asn_rdap.dns.resolver.Resolver")
+    @patch("enumerator.http_prober.requests.get")
+    def test_http_prober_unified_correlation_and_chunked_body(self, mock_get, mock_resolver_cls):
+        from enumerator.intelligence.asn_rdap import GLOBAL_ASN_RDAP
+
+        def _clear_global_asn():
+            with GLOBAL_ASN_RDAP._lock:
+                GLOBAL_ASN_RDAP._memory_cache.pop("193.0.14.129", None)
+                GLOBAL_ASN_RDAP._live_queried.discard("193.0.14.129")
+
+        _clear_global_asn()
+        self.addCleanup(_clear_global_asn)
+
+        # 1. Multi-chunk DataDome response + 200 captcha challenge
+        resp = Mock()
+        resp.status_code = 200
+        resp.url = "https://protected.example.com"
+        resp.headers = {"Set-Cookie": "datadome=tok123; Path=/", "x-datadome": "protected"}
+        resp.history = []
+        resp.iter_content.return_value = iter([
+            b"<html><head><title>Blocked Portal</title></head>",
+            b"<body><script src='https://geo.captcha-delivery.com/c.js'></script></body></html>",
+        ])
+        mock_get.return_value = resp
+
+        res = _probe_single_host("protected.example.com", timeout=1.0, known_ip="198.51.100.99")
+        self.assertTrue(res["waf_detected"])
+        self.assertEqual(res["waf_provider"], "DataDome WAF")
+        self.assertEqual(res["waf_badge"], "datadome")
+        self.assertTrue(res["waf_confirmed"])
+        self.assertEqual(res["waf_confidence"], "high")
+        self.assertEqual(res["title"], "Blocked Portal")
+
+        # 2. Unlisted public IP without HTTP WAF headers still correlates via Team Cymru live ASN
+        mock_resolver = mock_resolver_cls.return_value
+        rdata_origin = Mock()
+        rdata_origin.strings = [b"19551 | 193.0.14.0/24 | US | arin | 2021-01-01"]
+        rdata_org = Mock()
+        rdata_org.strings = [b"19551 | US | arin | 2015-01-01 | INCAPSULA, US"]
+        mock_resolver.resolve.side_effect = [[rdata_origin], [rdata_org]]
+
+        plain_resp = Mock()
+        plain_resp.status_code = 200
+        plain_resp.url = "https://asn-waf.example.com"
+        plain_resp.headers = {"Server": "nginx"}
+        plain_resp.history = []
+        plain_resp.iter_content.return_value = iter([b"<html><title>OK</title></html>"])
+        mock_get.return_value = plain_resp
+
+        asn_res = _probe_single_host("asn-waf.example.com", timeout=1.0, known_ip="193.0.14.129")
+        self.assertTrue(asn_res["waf_detected"])
+        self.assertEqual(asn_res["waf_provider"], "Imperva WAF")
+        self.assertEqual(asn_res["asn"], 19551)
+        self.assertIn("ASN Match", asn_res["waf_evidence"])
+
+    def test_baseline_migration_allows_large_expansion_and_tracks_diff(self):
+        import shutil
+        import tempfile
+        tmp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp_dir, True)
+        cfg = IntelligenceConfig(cache_dir=tmp_dir)
+        db = IntelligenceDatabase(config=cfg)
+        mock_session = Mock()
+        updater = IntelligenceUpdater(db=db, config=cfg, session=mock_session)
+
+        # Baseline Microsoft Azure has 6 seed CIDRs; migrating to 120 official CIDRs (>10x) must succeed
+        large_cidrs = [f"20.{i}.0.0/16" for i in range(120)]
+        r1 = Mock(status_code=200, headers={"ETag": '"v1"'})
+        r1.json.return_value = {
+            "changeNumber": 500,
+            "values": [{"name": "AzureCloud", "properties": {"addressPrefixes": large_cidrs}}],
+        }
+        # Second update removes 2 CIDRs and adds 1 new CIDR (normal valid delta)
+        updated_cidrs = large_cidrs[2:] + ["20.200.0.0/16"]
+        r2 = Mock(status_code=200, headers={"ETag": '"v2"'})
+        r2.json.return_value = {
+            "changeNumber": 501,
+            "values": [{"name": "AzureCloud", "properties": {"addressPrefixes": updated_cidrs}}],
+        }
+        # Third update drops >50% (down to 10 CIDRs) -> must be rejected cleanly with diff note
+        tiny_cidrs = [f"20.{i}.0.0/16" for i in range(10)]
+        r3 = Mock(status_code=200, headers={"ETag": '"v3"'})
+        r3.json.return_value = {
+            "changeNumber": 502,
+            "values": [{"name": "AzureCloud", "properties": {"addressPrefixes": tiny_cidrs}}],
+        }
+        mock_session.get.side_effect = [r1, r2, r3]
+
+        res1 = updater.update_provider("Microsoft Azure", force=True)
+        self.assertEqual(res1["status"], "updated")
+        self.assertEqual(res1["total_cidrs"], 120)
+
+        res2 = updater.update_provider("Microsoft Azure", force=True)
+        self.assertEqual(res2["status"], "updated")
+        self.assertEqual(res2["added_count"], 1)
+        self.assertEqual(res2["removed_count"], 2)
+        self.assertIn("20.0.0.0/16", res2["removed"])
+        self.assertEqual(db.providers["Microsoft Azure"].last_diff["removed_count"], 2)
+
+        res3 = updater.update_provider("Microsoft Azure", force=True)
+        self.assertEqual(res3["status"], "rejected")
+        self.assertEqual(len(db.providers["Microsoft Azure"].ipv4), 119)
+        self.assertEqual(db.providers["Microsoft Azure"].last_diff["status"], "rejected")
+
+    def test_ripestat_bgp_sync_dedicated_asn_provider(self):
+        import shutil
+        import tempfile
+        tmp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp_dir, True)
+        cfg = IntelligenceConfig(cache_dir=tmp_dir)
+        db = IntelligenceDatabase(config=cfg)
+        mock_session = Mock()
+        updater = IntelligenceUpdater(db=db, config=cfg, session=mock_session)
+
+        mock_resp = Mock(status_code=200, headers={})
+        mock_resp.json.return_value = {
+            "status": "ok",
+            "data": {
+                "prefixes": [
+                    {"prefix": "199.83.128.0/21"},
+                    {"prefix": "198.143.32.0/19"},
+                    {"prefix": "149.126.72.0/21"},
+                    {"prefix": "45.64.64.0/22"},
+                    {"prefix": "107.154.0.0/16"},
+                    {"prefix": "192.230.64.0/18"},
+                    {"prefix": "45.60.0.0/16"},
+                    {"prefix": "203.0.113.200/24"},  # New BGP block added alongside baseline
+                    {"prefix": "203.0.113.99/32"},   # > /28 host route filtered out when broader exist
+                ]
+            },
+        }
+        mock_session.get.return_value = mock_resp
+
+        res = updater.update_provider("Imperva WAF", force=True)
+        self.assertEqual(res["status"], "updated")
+        self.assertGreaterEqual(res["total_cidrs"], 12)
+        self.assertIn("203.0.113.0/24", db.providers["Imperva WAF"].ipv4)
+        self.assertNotIn("203.0.113.99/32", db.providers["Imperva WAF"].ipv4)
+
+    def test_bucketed_database_lpm_and_disk_hot_reload(self):
+        import json
+        import os
+        import shutil
+        import tempfile
+        import time
+        tmp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp_dir, True)
+        cfg = IntelligenceConfig(cache_dir=tmp_dir)
+        db = IntelligenceDatabase(config=cfg)
+
+        # Register custom /24 origin and /16 origin + CDN check
+        db.update_provider_dataset(ProviderDataset(
+            provider="DigitalOcean",
+            category="vps_hosting",
+            ipv4=["159.203.0.0/16"],
+            source="official",
+        ))
+        match = db.lookup_ip("159.203.10.20")
+        self.assertIsNotNone(match)
+        self.assertEqual(match[0], "DigitalOcean")
+        self.assertTrue(match[2])
+
+        # Write dynamic cache directly to disk (simulating external CLI --update-intel)
+        db.save_to_cache()
+        cache_file = db._get_cache_file_path()
+        with open(cache_file, "r", encoding="utf-8") as f:
+            payload = json.load(f)
+        payload["providers"]["Cloudflare WAF"]["ipv4"].append("198.18.42.0/24")
+        with open(cache_file, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+        future_mtime = time.time() + 5.0
+        os.utime(cache_file, (future_mtime, future_mtime))
+        db._last_stat_ts = 0.0  # bypass 2s stat throttle cleanly for deterministic unit test
+
+        reloaded = db.lookup_ip("198.18.42.10")
+        self.assertIsNotNone(reloaded)
+        self.assertEqual(reloaded[0], "Cloudflare WAF")
+
+    @patch("enumerator.intelligence.asn_rdap.dns.resolver.Resolver")
+    def test_team_cymru_country_code_global_geo_and_startup_refresh(self, mock_resolver_cls):
+        import shutil
+        import tempfile
+        tmp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp_dir, True)
+
+        mock_resolver = mock_resolver_cls.return_value
+        rdata_origin = Mock()
+        rdata_origin.strings = [b"13335 | 1.2.3.0/24 | IN | apnic | 2020-01-01"]
+        rdata_org = Mock()
+        rdata_org.strings = [b"13335 | IN | apnic | 2020-01-01 | CLOUDFLARENET, US"]
+        mock_resolver.resolve.side_effect = [[rdata_origin], [rdata_org]]
+
+        svc = AsnRdapService(config=IntelligenceConfig(cache_dir=tmp_dir, enable_live_updates=True, enable_rdap_enrichment=False))
+        engine = CorrelationEngine(asn_service=svc)
+        cls_res = engine.classify_single_ip("1.2.3.4", live_asn=True)
+        self.assertEqual(cls_res.country_code, "IN")
+        self.assertEqual(cls_res.country_name, "India")
+        self.assertEqual(cls_res.country_flag, "🇮🇳")
+
+        # Verify smart startup refresh tracks +added/-dropped CIDRs & enforces cooldown
+        cfg = IntelligenceConfig(
+            cache_dir=tmp_dir,
+            auto_refresh_on_startup=True,
+            startup_refresh_cooldown_seconds=300,
+        )
+        db = IntelligenceDatabase(config=cfg)
+        mock_session = Mock()
+        cf_base_v4 = list(db.providers["Cloudflare WAF"].ipv4)
+        cf_base_v6 = list(db.providers["Cloudflare WAF"].ipv6)
+
+        def fake_get(url, **kwargs):
+            if "api.cloudflare.com" in url:
+                resp = Mock(status_code=200, headers={"ETag": '"cf-start"'})
+                resp.json.return_value = {
+                    "result": {
+                        "ipv4_cidrs": cf_base_v4[1:] + ["198.18.99.0/24"],
+                        "ipv6_cidrs": cf_base_v6,
+                    }
+                }
+                return resp
+            raise RuntimeError("offline mock")
+
+        mock_session.get.side_effect = fake_get
+        updater = IntelligenceUpdater(db=db, config=cfg, session=mock_session)
+        summary1 = updater.refresh_on_startup()
+        self.assertEqual(summary1["status"], "completed")
+        self.assertTrue(any(c["provider"] == "Cloudflare WAF" and c["added_count"] == 1 and c["removed_count"] == 1 for c in summary1["changed"]))
+
+        # Immediate second restart check skips recently checked Cloudflare via startup cooldown
+        summary2 = updater.refresh_on_startup()
+        self.assertEqual(summary2["results"]["Cloudflare WAF"]["status"], "cached")
 
 
 if __name__ == "__main__":

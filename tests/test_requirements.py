@@ -103,19 +103,23 @@ class RequirementChecks(unittest.TestCase):
 
     def test_scan_respects_the_selected_sources(self):
         import time
+        from pathlib import Path
         from app import app
 
         subfinder_provider = Mock(return_value=(['api.example.com'], None, 1))
         amass_provider = Mock()
         sslmate_provider = Mock()
-        with app.test_client() as client, patch.dict(
-            'app.PROVIDERS',
-            {
-                'amass': amass_provider,
-                'subfinder': subfinder_provider,
-                'sslmate': sslmate_provider,
-            },
-        ):
+        with tempfile.TemporaryDirectory() as tmpdir, \
+             patch('enumerator.history_store.DB_PATH', Path(tmpdir) / 'test_scan_history.db'), \
+             app.test_client() as client, \
+             patch.dict(
+                 'app.PROVIDERS',
+                 {
+                     'amass': amass_provider,
+                     'subfinder': subfinder_provider,
+                     'sslmate': sslmate_provider,
+                 },
+             ):
             response = client.post('/api/scan', json={
                 'domain': 'example.com',
                 'sources': ['subfinder'],

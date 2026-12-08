@@ -142,6 +142,32 @@ class TestCnameAuditor(unittest.TestCase):
             self.assertEqual(findings[1]["host"], "info.com")
             self.assertEqual(findings[2]["host"], "safe.com")
 
+    def test_single_cname_chain_resolution_without_duplicate_calls(self):
+        """_audit_single_host should resolve the CNAME chain only once in normal execution."""
+        mock_resp = Mock()
+        mock_resp.status_code = 200
+        mock_resp.iter_content = Mock(return_value=iter([b"<html>OK</html>"]))
+        mock_resp.text = "<html>OK</html>"
+
+        with patch("enumerator.cname_auditor.resolve_cname_chain", return_value=["app.myshopify.com"]) as mock_chain, \
+             patch("enumerator.cname_auditor.requests.get", return_value=mock_resp):
+            res = _audit_single_host("shop.example.com")
+            self.assertEqual(res["status"], "safe")
+            self.assertEqual(mock_chain.call_count, 1)
+
+    def test_active_site_containing_vendor_name_not_flagged_dangling(self):
+        """Live claimed pages mentioning provider names or generic 404 text must remain safe."""
+        mock_resp = Mock()
+        mock_resp.status_code = 200
+        mock_resp.iter_content = Mock(return_value=iter([b"<html><body>Powered by Fly.io and UptimeRobot</body></html>"]))
+        mock_resp.text = "Powered by Fly.io and UptimeRobot"
+
+        for target_cname in ("myapp.fly.dev", "stats.uptimerobot.com"):
+            with patch("enumerator.cname_auditor.resolve_cname_chain", return_value=[target_cname]), \
+                 patch("enumerator.cname_auditor.requests.get", return_value=mock_resp):
+                res = _audit_single_host("status.example.com")
+                self.assertEqual(res["status"], "safe", f"False positive dangling for {target_cname}")
+
 
 if __name__ == "__main__":
     unittest.main()

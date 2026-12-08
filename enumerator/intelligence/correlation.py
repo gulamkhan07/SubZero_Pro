@@ -8,7 +8,7 @@ from functools import lru_cache
 import logging
 from typing import Any, Dict, List, Optional, Tuple
 
-from enumerator.intelligence.asn_rdap import GLOBAL_ASN_RDAP, AsnRdapService
+from enumerator.intelligence.asn_rdap import GLOBAL_ASN_RDAP, AsnRdapService, country_info_from_code
 from enumerator.intelligence.database import GLOBAL_DATABASE, IntelligenceDatabase
 from enumerator.intelligence.models import (
     EvidenceBundle,
@@ -39,6 +39,7 @@ class CorrelationEngine:
         cname_str: str = "",
         http_waf_info: Optional[Dict[str, Any]] = None,
         asn_override: Optional[int] = None,
+        live_asn: Optional[bool] = None,
     ) -> SingleIPClassification:
         """
         Classifies an individual IP address with full evidence correlation.
@@ -76,13 +77,19 @@ class CorrelationEngine:
             evidence.details["cidr_provider"] = cidr_provider
             evidence.details["provenance"] = prov_data
 
-        # 2. ASN Enrichment
-        asn_info = self.asn_service.lookup_ip_intel(clean_ip)
+        # 2. ASN & Country Enrichment
+        asn_info = self.asn_service.lookup_ip_intel(clean_ip, allow_network=live_asn)
         effective_asn = asn_override or asn_info.get("asn")
-        asn_providers = self.asn_service.get_providers_for_asn(effective_asn) if effective_asn else []
+        asn_org = asn_info.get("asn_org", "")
+        asn_country = asn_info.get("country_code", "")
+        asn_providers = self.asn_service.get_providers_for_asn(effective_asn, asn_org=asn_org) if effective_asn else []
         if effective_asn:
             evidence.asn_match = bool(asn_providers)
             evidence.details["asn"] = effective_asn
+            if asn_org:
+                evidence.details["asn_org"] = asn_org
+            if asn_country:
+                evidence.details["country_code"] = asn_country
             evidence.details["asn_providers"] = asn_providers
 
         # 3. CNAME Fingerprinting
@@ -97,6 +104,8 @@ class CorrelationEngine:
             evidence.http_body_match = bool(http_waf_info.get("is_blocked"))
             evidence.details["http_provider"] = http_waf_info.get("waf_provider")
             evidence.details["http_evidence"] = http_waf_info.get("evidence", "")
+            if http_waf_info.get("layers"):
+                evidence.details["waf_layers"] = http_waf_info.get("layers")
 
         # ---------------------------------------------------------------------
         # Correlation & Evidence Hierarchy Resolution
@@ -191,6 +200,10 @@ class CorrelationEngine:
             status = "conflicting"
             evidence.details["conflict_candidates"] = conflict_candidates
 
+        c_name, c_code, c_flag = ("Global", "", "🌐")
+        if asn_country:
+            c_name, c_code, c_flag = country_info_from_code(asn_country)
+
         return SingleIPClassification(
             ip=clean_ip,
             network_provider=network_provider,
@@ -203,6 +216,9 @@ class CorrelationEngine:
             label=label,
             confidence=confidence,
             evidence=evidence,
+            country_name=c_name,
+            country_code=c_code,
+            country_flag=c_flag,
             status=status,
             asn=effective_asn,
             asn_org=asn_info.get("asn_org", ""),
@@ -238,6 +254,7 @@ class CorrelationEngine:
         cname_str: str = "",
         http_waf_info: Optional[Dict[str, Any]] = None,
         get_geo_func=None,
+        live_asn: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """
         Classifies every resolved IP independently, gathers per-IP evidence,
@@ -283,12 +300,13 @@ class CorrelationEngine:
         # Classify each IP independently
         classifications: List[SingleIPClassification] = []
         for ip in valid_ips:
-            cls = self.classify_single_ip(ip, cname_str=cname_str, http_waf_info=http_waf_info)
+            cls = self.classify_single_ip(ip, cname_str=cname_str, http_waf_info=http_waf_info, live_asn=live_asn)
             if get_geo_func:
                 geo = get_geo_func(ip)
-                cls.country_name = geo.get("country_name", "Global")
-                cls.country_code = geo.get("country_code", "")
-                cls.country_flag = geo.get("country_flag", "🌐")
+                if not (geo.get("country_name") in ("Global", "Unknown") and cls.country_code):
+                    cls.country_name = geo.get("country_name", "Global")
+                    cls.country_code = geo.get("country_code", "")
+                    cls.country_flag = geo.get("country_flag", "🌐")
             classifications.append(cls)
 
         primary_cls = classifications[0]

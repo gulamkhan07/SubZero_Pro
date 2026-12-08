@@ -364,3 +364,42 @@ class TestSubZeroCLI(unittest.TestCase):
             self.assertIn('found.example.com', audited_hosts)
             probed_hosts = mock_probe.call_args[0][0]
             self.assertIn('found.example.com', probed_hosts)
+
+    @patch('enumerator.cli.check_domain_multi_resolver')
+    @patch('enumerator.cli.scan_permutations')
+    def test_cli_scan_permutations_with_resolve_dns(self, mock_scan_perm, mock_resolve):
+        mock_scan_perm.return_value = {
+            'results': [
+                {'host': 'dev.api.example.com', 'status': 'resolved', 'alive': True, 'ips': ['1.1.1.1'], 'resolver': 'Cloudflare'}
+            ]
+        }
+        mock_resolve.return_value = {
+            'status': 'resolved',
+            'ips': ['2.2.2.2'],
+            'cname': '',
+            'resolver': 'Google',
+            'summary': 'Live'
+        }
+        with patch('enumerator.cli.PROVIDERS', {'otx': lambda d: (['api.example.com'], None, 1)}):
+            data = run_cli_scan(
+                domain="example.com",
+                sources=["otx"],
+                run_permutations=True,
+                resolve_dns=True,
+                silent=True
+            )
+            self.assertEqual(data['errors'], [])
+            by_sub = {r['subdomain']: r for r in data['results']}
+            self.assertEqual(by_sub['dev.api.example.com']['dns_status'], 'resolved')
+            self.assertEqual(by_sub['dev.api.example.com']['ips'], ['1.1.1.1'])
+            self.assertEqual(by_sub['api.example.com']['ips'], ['2.2.2.2'])
+
+    @patch('enumerator.cli.run_cli_scan')
+    def test_cli_ip_intel_auto_enables_resolve_dns(self, mock_run):
+        mock_run.return_value = {
+            'domain': 'example.com', 'subdomains': [], 'results': [],
+            'sources': {}, 'errors': [], 'elapsed': 0.1
+        }
+        main(["-d", "example.com", "--ip-intel", "-silent"])
+        self.assertTrue(mock_run.call_args.kwargs['resolve_dns'])
+        self.assertTrue(mock_run.call_args.kwargs['ip_intel'])

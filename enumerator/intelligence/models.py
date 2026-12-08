@@ -69,6 +69,7 @@ class ProviderMetadata:
     refresh_interval_hours: int = 24
     trust_level: TrustLevel = TrustLevel.HEURISTIC
     fallback_strategy: str = "use_last_known_good"
+    supports_bgp_sync: bool = False
 
 
 @dataclass
@@ -86,6 +87,7 @@ class ProviderDataset:
     version: Optional[str] = None
     status: str = "healthy"  # "healthy", "stale", "rejected"
     provenance: List[Dict[str, Any]] = field(default_factory=list)
+    last_diff: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -102,6 +104,7 @@ class ProviderDataset:
             "version": self.version,
             "status": self.status,
             "provenance": self.provenance,
+            "last_diff": self.last_diff,
         }
 
 

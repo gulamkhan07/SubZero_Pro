@@ -173,6 +173,7 @@ class TestAdvancedFeatures(unittest.TestCase):
         wc_info = {'is_wildcard': False, 'wildcard_ips': [], 'wildcard_cnames': []}
         _enrich_subdomain_record(item, dns_res, wc_info)
         self.assertEqual(item['dns'], 'resolved')
+        self.assertEqual(item['cname'], 'example.cdn.cloudflare.net')
         self.assertEqual(item['primary_ip'], '104.21.5.12')
         self.assertEqual(item['waf_provider'], 'Cloudflare WAF')
         self.assertTrue(item['is_cdn'])
@@ -211,11 +212,15 @@ class TestAdvancedFeatures(unittest.TestCase):
         self.assertEqual(PROJECT_META['developed_by'], 'SubZero Community')
 
     def test_prune_old_history_executes(self):
+        import tempfile
+        from pathlib import Path
         from enumerator.history_store import prune_old_history, save_scan_history
-        # Save a mock scan record
-        save_scan_history('test-prune-id', 'test.com', [{'subdomain': 'a.test.com'}], {'crtsh': 1})
-        pruned = prune_old_history(max_age_days=0, max_rows=0)
-        self.assertGreaterEqual(pruned, 0)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            test_db = Path(tmpdir) / 'test_prune_history.db'
+            with patch('enumerator.history_store.DB_PATH', test_db):
+                save_scan_history('test-prune-id', 'test.com', [{'subdomain': 'a.test.com'}], {'crtsh': 1})
+                pruned = prune_old_history(max_age_days=0, max_rows=0)
+                self.assertGreaterEqual(pruned, 0)
 
     def test_timeout_adapter_sets_default(self):
         from enumerator.request_utils import _TimeoutAdapter

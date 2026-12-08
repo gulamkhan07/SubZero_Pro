@@ -48,6 +48,7 @@ def _enrich_subdomain_record(item: Dict[str, Any], dns_res: Dict[str, Any], wc_i
     ips = dns_res.get('ips', [])
     cname = dns_res.get('cname', '')
     item['dns_ips'] = ips
+    item['cname'] = cname
     is_catchall = is_wildcard_false_positive(ips, cname, wc_info)
     item['is_wildcard_catchall'] = is_catchall
     if is_catchall:
@@ -343,10 +344,12 @@ def _run_scan(job_id: str, selected: List[str]) -> None:
         job['results'] = list(results)
 
     # 4. Advanced Discovery & Intelligence Post-Processing
-    if job['dns_validation'] and results:
-        # A. TLS SAN Certificate Scraping across resolved IPs
-        all_resolved_ips = list(set(ip for r in results for ip in r.get('dns_ips', []) if ip))
-        if all_resolved_ips:
+    if job['dns_validation'] and results and not job.get('cancelled'):
+        # A. TLS SAN Certificate Scraping across resolved non-catchall IPs
+        all_resolved_ips = list(set(
+            ip for r in results if not r.get('is_wildcard_catchall') for ip in r.get('dns_ips', []) if ip
+        ))
+        if all_resolved_ips and not job.get('cancelled'):
             _add_log(job, f"[*] Probing TLS SAN certificates across {len(all_resolved_ips[:50])} live IP(s) on ports 443 & 8443...")
             try:
                 tls_subs = scrape_tls_sans(all_resolved_ips[:50], main_target, ports=[443, 8443], max_workers=15, timeout=2.5)
@@ -358,8 +361,11 @@ def _run_scan(job_id: str, selected: List[str]) -> None:
                 _add_log(job, f"[!] TLS probe notice: {e}")
 
         # B. Confirmed True Origin IP (WAF Bypass) Active Verification
-        candidate_origin_ips = list(set(r.get('primary_ip') for r in results if r.get('is_origin') and r.get('primary_ip')))
-        if candidate_origin_ips:
+        candidate_origin_ips = list(set(
+            r.get('primary_ip') for r in results
+            if r.get('is_origin') and r.get('primary_ip') and not r.get('is_wildcard_catchall')
+        ))
+        if candidate_origin_ips and not job.get('cancelled'):
             _add_log(job, f"[*] Actively verifying True Origin IPs against WAF bypass for {len(candidate_origin_ips[:10])} candidate(s)...")
             try:
                 ver_map = verify_origin_candidates(candidate_origin_ips[:10], main_target, max_workers=8, timeout=3.0)
@@ -373,7 +379,7 @@ def _run_scan(job_id: str, selected: List[str]) -> None:
                 _add_log(job, f"[!] Origin verification notice: {e}")
 
         # C. Reverse DNS (PTR) Subnet Sweep
-        if candidate_origin_ips:
+        if candidate_origin_ips and not job.get('cancelled'):
             _add_log(job, "[*] Running reverse DNS (PTR) sweep on origin subnets...")
             try:
                 ptr_res = sweep_ips_for_ptrs(candidate_origin_ips[:5], main_target, sweep_surrounding=True, window=3, max_workers=15)
@@ -386,7 +392,7 @@ def _run_scan(job_id: str, selected: List[str]) -> None:
                 _add_log(job, f"[!] PTR sweep notice: {e}")
 
         # D. Shodan InternetDB Harvest (100% Free, Zero Key Required)
-        if all_resolved_ips:
+        if all_resolved_ips and not job.get('cancelled'):
             _add_log(job, f"[*] Querying Shodan InternetDB across {len(all_resolved_ips[:40])} live IP(s) for free intelligence...")
             try:
                 shodan_fn = getattr(sys.modules.get('app'), 'harvest_shodan_internetdb', harvest_shodan_internetdb)
@@ -400,24 +406,25 @@ def _run_scan(job_id: str, selected: List[str]) -> None:
                 _add_log(job, f"[!] Shodan InternetDB notice: {e}")
 
         # E. Multi-Level & Multi-Tenant Nested Subdomain Discovery
-        current_hosts = list(found_by.keys())
-        _add_log(job, "[*] Mining multi-level tenant sub-zones for nested asset discovery...")
-        try:
-            nested_subs = discover_nested_subdomains(
-                main_target,
-                current_hosts,
-                max_candidates=300,
-                max_workers=60,
-                dns_resolver=selected_res,
-                log_cb=lambda m: _add_log(job, m),
-                wildcard_info=wc_info
-            )
-            new_nested = [s for s in nested_subs if s not in found_by and s != main_target]
-            if new_nested:
-                _add_log(job, f"[NESTED-ENGINE] 🔥 Discovered {len(new_nested)} verified live nested subdomain(s)!")
-                _resolve_and_enrich_hosts(new_nested, 'nested-engine', selected_res, wc_info, found_by, results, job)
-        except Exception as e:
-            _add_log(job, f"[!] Nested discovery notice: {e}")
+        if not job.get('cancelled'):
+            current_hosts = list(found_by.keys())
+            _add_log(job, "[*] Mining multi-level tenant sub-zones for nested asset discovery...")
+            try:
+                nested_subs = discover_nested_subdomains(
+                    main_target,
+                    current_hosts,
+                    max_candidates=300,
+                    max_workers=60,
+                    dns_resolver=selected_res,
+                    log_cb=lambda m: _add_log(job, m),
+                    wildcard_info=wc_info
+                )
+                new_nested = [s for s in nested_subs if s not in found_by and s != main_target]
+                if new_nested:
+                    _add_log(job, f"[NESTED-ENGINE] 🔥 Discovered {len(new_nested)} verified live nested subdomain(s)!")
+                    _resolve_and_enrich_hosts(new_nested, 'nested-engine', selected_res, wc_info, found_by, results, job)
+            except Exception as e:
+                _add_log(job, f"[!] Nested discovery notice: {e}")
 
     with JOBS_LOCK:
         if job['cancelled']:

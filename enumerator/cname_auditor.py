@@ -46,7 +46,7 @@ SERVICE_SIGNATURES: List[Dict[str, Any]] = [
     {
         "service": "GitHub Pages",
         "cname_patterns": [r".*\.github\.io"],
-        "fingerprints": ["There isn't a GitHub Pages site here", "404 - Not Found"],
+        "fingerprints": ["There isn't a GitHub Pages site here"],
         "remediation": "Remove the CNAME pointing to github.io or configure custom domain in your GitHub repository."
     },
     {
@@ -116,7 +116,7 @@ SERVICE_SIGNATURES: List[Dict[str, Any]] = [
     {
         "service": "AWS Elastic Beanstalk",
         "cname_patterns": [r".*\.elasticbeanstalk\.com"],
-        "fingerprints": ["404 Not Found", "NoSuchHost"],
+        "fingerprints": ["NoSuchHost", "Invalid S3 bucket"],
         "remediation": "Claim the Elastic Beanstalk environment or remove the dangling CNAME."
     },
     {
@@ -131,7 +131,7 @@ SERVICE_SIGNATURES: List[Dict[str, Any]] = [
     {
         "service": "Netlify",
         "cname_patterns": [r".*\.netlify\.app", r".*\.netlify\.com"],
-        "fingerprints": ["Not Found - Request ID", "page not found", "Netlify - Page Not Found"],
+        "fingerprints": ["Not Found - Request ID", "Netlify - Page Not Found"],
         "remediation": "Attach domain to your Netlify site or remove the CNAME record."
     },
     {
@@ -139,15 +139,14 @@ SERVICE_SIGNATURES: List[Dict[str, Any]] = [
         "cname_patterns": [r".*\.vercel\.app", r".*\.vercel-dns\.com", r".*\.cname\.vercel-dns\.com"],
         "fingerprints": [
             "The deployment could not be found on Vercel",
-            "DEPLOYMENT_NOT_FOUND",
-            "404: NOT_FOUND"
+            "DEPLOYMENT_NOT_FOUND"
         ],
         "remediation": "Configure domain in Vercel project settings or delete the DNS record."
     },
     {
         "service": "Fly.io",
         "cname_patterns": [r".*\.fly\.dev"],
-        "fingerprints": ["404 Not Found", "Fly.io"],
+        "fingerprints": ["Could not find app", "404 Not Found - Fly.io"],
         "remediation": "Allocate certificate and domain in Fly.io dashboard or delete pointer."
     },
     {
@@ -174,13 +173,13 @@ SERVICE_SIGNATURES: List[Dict[str, Any]] = [
     {
         "service": "Strikingly",
         "cname_patterns": [r".*\.strikinglydns\.com"],
-        "fingerprints": ["page not found", "Page not found - Strikingly"],
+        "fingerprints": ["Page not found - Strikingly"],
         "remediation": "Claim domain in Strikingly or delete the dangling CNAME."
     },
     {
         "service": "Cargo Collective",
         "cname_patterns": [r".*\.cargocollective\.com", r".*\.cargo\.site"],
-        "fingerprints": ["404 Not Found", "cargocollective.com"],
+        "fingerprints": ["If you are the owner of this site", "404 Not Found — Cargo"],
         "remediation": "Configure custom URL in Cargo admin or remove CNAME."
     },
     {
@@ -225,7 +224,7 @@ SERVICE_SIGNATURES: List[Dict[str, Any]] = [
     {
         "service": "SurveyGizmo",
         "cname_patterns": [r".*\.sgizmo\.com", r".*\.surveygizmo\.com"],
-        "fingerprints": ["data-html2canvas-ignore", "SurveyGizmo"],
+        "fingerprints": ["data-html2canvas-ignore", "This survey is not available"],
         "remediation": "Link domain in SurveyGizmo or delete CNAME."
     },
     {
@@ -276,7 +275,7 @@ SERVICE_SIGNATURES: List[Dict[str, Any]] = [
     {
         "service": "Bitly",
         "cname_patterns": [r".*\.bitly\.com", r".*\.cname\.bitly\.com"],
-        "fingerprints": ["404: Not Found", "bitly"],
+        "fingerprints": ["Something's wrong here", "Bitly | Custom Domain Not Configured"],
         "remediation": "Configure custom short domain in Bitly or remove CNAME."
     },
     {
@@ -324,7 +323,7 @@ SERVICE_SIGNATURES: List[Dict[str, Any]] = [
     {
         "service": "JetBrains Hub / YouTrack",
         "cname_patterns": [r".*\.myjetbrains\.com"],
-        "fingerprints": ["is not found", "No account found"],
+        "fingerprints": ["is not registered in JetBrains", "No account found"],
         "remediation": "Configure custom domain in JetBrains Cloud or delete CNAME."
     },
     {
@@ -366,7 +365,7 @@ SERVICE_SIGNATURES: List[Dict[str, Any]] = [
     {
         "service": "Short.io",
         "cname_patterns": [r".*\.short\.gy", r".*\.cname\.short\.io"],
-        "fingerprints": ["Link does not exist", "Short.io"],
+        "fingerprints": ["Link does not exist", "Domain is not configured on Short.io"],
         "remediation": "Link domain in Short.io or delete CNAME."
     },
     {
@@ -378,13 +377,13 @@ SERVICE_SIGNATURES: List[Dict[str, Any]] = [
     {
         "service": "SmugMug",
         "cname_patterns": [r".*\.smugmug\.com"],
-        "fingerprints": ["Page Not Found", "SmugMug"],
+        "fingerprints": ["Page Not Found | SmugMug", "Site not found on SmugMug"],
         "remediation": "Configure custom domain in SmugMug or delete CNAME."
     },
     {
         "service": "Tave",
         "cname_patterns": [r".*\.tave\.com"],
-        "fingerprints": ["Checking your browser before accessing", "tave.com"],
+        "fingerprints": ["Error 404: Page Not Found", "Domain not configured"],
         "remediation": "Configure domain in Táve or delete CNAME."
     },
     {
@@ -408,7 +407,7 @@ SERVICE_SIGNATURES: List[Dict[str, Any]] = [
     {
         "service": "Uptimerobot",
         "cname_patterns": [r".*\.uptimerobot\.com"],
-        "fingerprints": ["page not found", "UptimeRobot"],
+        "fingerprints": ["page not found - UptimeRobot", "Status page not found"],
         "remediation": "Configure custom status page in UptimeRobot or delete CNAME."
     },
     {
@@ -444,7 +443,7 @@ SERVICE_SIGNATURES: List[Dict[str, Any]] = [
     {
         "service": "Notion",
         "cname_patterns": [r".*\.notion\.site"],
-        "fingerprints": ["This page doesn’t exist", "Notion – The all-in-one workspace"],
+        "fingerprints": ["This page doesn’t exist", "This page doesn't exist"],
         "remediation": "Configure custom domain in Notion workspace or delete CNAME."
     },
     {
@@ -512,6 +511,9 @@ def resolve_cname(host: str) -> str:
     """
     chain = resolve_cname_chain(host, max_depth=5)
     return chain[-1] if chain else ""
+
+
+_DEFAULT_RESOLVE_CNAME = resolve_cname
 
 
 def resolve_cname_chain(host: str, max_depth: int = 5) -> List[str]:
@@ -600,7 +602,14 @@ def _audit_single_host(host: str) -> dict:
     if not host:
         return {}
 
-    cname = resolve_cname(host)
+    # Avoid calling resolve_cname_chain twice when resolve_cname hasn't been mocked externally.
+    if resolve_cname is _DEFAULT_RESOLVE_CNAME:
+        chain = resolve_cname_chain(host, max_depth=5)
+        cname = chain[-1] if chain else ""
+    else:
+        cname = resolve_cname(host)
+        chain = [cname] if cname else []
+
     if not cname:
         return {
             "host": host,
@@ -611,12 +620,6 @@ def _audit_single_host(host: str) -> dict:
             "evidence": "No external CNAME alias detected.",
             "remediation": "None required."
         }
-
-    chain = resolve_cname_chain(host, max_depth=5)
-    if not chain:
-        chain = [cname]
-    elif cname not in chain:
-        chain.append(cname)
 
     # Match CNAME against cloud service patterns across entire chain
     matched_rule = None

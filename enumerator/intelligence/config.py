@@ -16,6 +16,9 @@ class IntelligenceConfig:
     enable_asn_enrichment: bool = True
     enable_rdap_enrichment: bool = True
     enable_live_updates: bool = False
+    auto_refresh_on_startup: bool = True
+    startup_refresh_cooldown_seconds: int = 60
+    startup_refresh_force: bool = False
     proxy_url: str = ""
     log_level: str = "INFO"
 
@@ -37,6 +40,9 @@ class IntelligenceConfig:
             enable_asn_enrichment=os.environ.get("SUBZERO_INTEL_ENABLE_ASN", "true").lower() in ("1", "true", "yes"),
             enable_rdap_enrichment=os.environ.get("SUBZERO_INTEL_ENABLE_RDAP", "true").lower() in ("1", "true", "yes"),
             enable_live_updates=os.environ.get("SUBZERO_INTEL_ENABLE_LIVE_UPDATES", "false").lower() in ("1", "true", "yes"),
+            auto_refresh_on_startup=os.environ.get("SUBZERO_INTEL_AUTO_REFRESH_ON_START", "true").lower() in ("1", "true", "yes"),
+            startup_refresh_cooldown_seconds=int(os.environ.get("SUBZERO_INTEL_STARTUP_COOLDOWN_SEC", "60")),
+            startup_refresh_force=os.environ.get("SUBZERO_INTEL_STARTUP_FORCE", "false").lower() in ("1", "true", "yes"),
             proxy_url=os.environ.get("SUBZERO_INTEL_PROXY", ""),
             log_level=os.environ.get("SUBZERO_INTEL_LOG_LEVEL", "INFO").upper(),
         )

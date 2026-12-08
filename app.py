@@ -130,7 +130,46 @@ if __name__ == '__main__':
         except Exception:
             pass
 
+    def _auto_refresh_intelligence():
+        try:
+            from enumerator.intelligence.config import GLOBAL_CONFIG
+            if not GLOBAL_CONFIG.auto_refresh_on_startup:
+                return
+            print("[INTEL-STARTUP] Checking dynamic IP range feeds in background...", flush=True)
+            from enumerator.intelligence.updater import GLOBAL_UPDATER
+            summary = GLOBAL_UPDATER.refresh_on_startup()
+            if summary.get('status') == 'disabled':
+                return
+            changed = summary.get('changed', [])
+            rejected = summary.get('rejected', [])
+            unchanged = summary.get('unchanged', 0)
+            fallback = summary.get('fallback', 0)
+            skipped = summary.get('cooldown_skipped', 0)
+            if changed:
+                print(
+                    f"[INTEL-STARTUP] IP ranges refreshed "
+                    f"({len(changed)} changed, {unchanged} unchanged, {fallback} offline fallback):",
+                    flush=True,
+                )
+                for item in changed:
+                    prov = item.get('provider')
+                    ac = item.get('added_count', 0)
+                    rc = item.get('removed_count', 0)
+                    rem_sample = f" | dropped: {', '.join(item.get('removed', [])[:3])}" if rc else ""
+                    print(f"  * {prov}: +{ac} added / -{rc} dropped (total={item.get('total_cidrs', 0)}){rem_sample}", flush=True)
+            else:
+                print(
+                    f"[INTEL-STARTUP] IP range check complete: "
+                    f"{unchanged} unchanged, {fallback} offline fallback, {skipped} recently checked.",
+                    flush=True,
+                )
+            for rej in rejected:
+                print(f"[INTEL-STARTUP] [WARN] {rej.get('provider')} update rejected: {rej.get('reason') or rej.get('message')}", flush=True)
+        except Exception as exc:
+            print(f"[INTEL-STARTUP] Intelligence refresh skipped: {exc}", flush=True)
+
     threading.Thread(target=_auto_check_tools, daemon=True).start()
+    threading.Thread(target=_auto_refresh_intelligence, daemon=True).start()
 
     print("[*] SubZero v2.2 running on http://127.0.0.1:5000 (Modular Decoupled Engine)")
     app.run(host='127.0.0.1', port=5000, debug=False)
