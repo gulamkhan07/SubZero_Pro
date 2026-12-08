@@ -55,7 +55,7 @@ python app.py
 
 ## 2. Testing & Verification
 
-Run the full **159-test unit test suite**:
+Run the full **174-test unit test suite**:
 ```powershell
 # Standard Python unittest (zero extra dependencies):
 python -m unittest discover -s tests -p "test_*.py"
@@ -66,7 +66,7 @@ uv run --with requests --with dnspython --with flask python -m unittest discover
 # Or with pytest:
 pytest tests/ -v
 ```
-All **159 test cases across 15 test modules** must pass with 100% green status, covering:
+All **174 test cases across 15 test files (+ `conftest.py`)** must pass with 100% green status, covering:
 - **`test_cli.py`**: Terminal CLI Engine, Wizard, silent piping, and Tool Exclusions.
 - **`test_dynamic_intelligence.py`**: Dynamic WAF/Cloud IP intelligence updater, ETag handling, and drop prevention.
 - **`test_ip_intel.py`**: IP Intelligence, ASN classification, and Origin Server vs CDN/WAF.
@@ -91,8 +91,8 @@ The application uses a **modular, decoupled architecture**:
 - **`app.py`**: Coordinates Flask configuration, blueprints registration, and background daemon cleanup threads.
 - **`routes/scan.py`**: Core scan initiation (`/api/scan`), progress polling (`/api/scan/<id>`), and cancellation.
 - **`routes/batch.py`**: Multi-domain concurrent batch scanner with real-time SSE event streaming.
-- **`routes/advanced.py`**: Dedicated endpoints for Permutations, Nested Sub-zones, AXFR audits, and Shodan InternetDB.
-- **`routes/audit.py`**: Dangling CNAME takeover auditing and live HTTP service prober.
+- **`routes/advanced.py`**: Dedicated endpoints for Permutations, Nested Sub-zones, and Shodan InternetDB.
+- **`routes/audit.py`**: Dangling CNAME takeover auditing, authoritative AXFR checks, and live HTTP service prober.
 - **`routes/history.py`**: Scan history timeline, attack surface diff comparisons, and deletion.
 - **`routes/download.py`**: Instant project ZIP bundle generator with automatic mtime staleness invalidation.
 - **`routes/export.py`**: Plaintext (`.txt`), CSV, JSON, and executive HTML export endpoints.
@@ -103,10 +103,12 @@ The application uses a **modular, decoupled architecture**:
 - **`services/batch_manager.py`**: Concurrent batch execution engine for up to 25 target domains.
 
 ### B. Dynamic WAF & Cloud Intelligence Engine (`enumerator/intelligence/`)
-- **`updater.py`**: Synchronizes official machine-readable IP feeds (AWS, Google Cloud, Cloudflare, Oracle, Fastly, BunnyCDN) using HTTP ETags and conditional GETs.
-- **`database.py`**: High-speed Radix/Interval tree indexing 6,100+ IPv4 and 2,800+ IPv6 subnets across 45 cataloged cloud and WAF vendors.
-- **`validation.py`**: Catastrophic drop protection preventing corrupted or partial feeds from wiping known-good CIDRs.
-- **`registry.py`**: Metadata catalog for 45 cloud providers, WAF signatures, and vendor IP feed endpoints.
+- **`updater.py`**: Synchronizes official vendor feeds (Cloudflare, AWS, Azure ServiceTags, GCP global/regional split, OCI, Fastly, BunnyCDN) + dedicated-ASN RIPEstat BGP sync with startup refresh & `+added/-dropped` diff history.
+- **`database.py`**: O(1) prefix-bucketed IPv4/IPv6 Longest Prefix Match index with bitmask comparisons and `mtime` hot-reload from `.runtime/intel_cache/dynamic_intelligence.json`.
+- **`correlation.py`**: Evidence-based correlation (`HTTP > CNAME > CIDR > ASN`) distinguishing confirmed WAFs, network ranges, direct origins, conflicts, and unknown IPs.
+- **`asn_rdap.py`**: Thread-safe zero-key Team Cymru DNS TXT lookup enriching live IPs with ASN, AS organization, and ISO country codes.
+- **`validation.py`**: Catastrophic drop (`>=50%`) and expansion protection with safe `baseline -> official` feed migration.
+- **`registry.py` / `models.py` / `config.py`**: Catalog of 53 cloud/WAF providers, dataclasses (`last_diff`), and environment config.
 - **`data/lkg_intelligence.json`**: Built-in Last-Known-Good baseline dataset for offline resilience.
 
 ### C. Reconnaissance & Security Auditing (`enumerator/`)
@@ -136,13 +138,17 @@ The application uses a **modular, decoupled architecture**:
 | `/api/scan/<id>` | GET | `?since=<index>` | Polls scan progress and live logs |
 | `/api/scan/<id>/cancel` | POST | — | Cancels active scan job |
 | `/api/batch/start` | POST | `{"domains": ["a.com", "b.com"]}` | Starts multi-domain batch scan |
-| `/api/batch/stream/<id>` | GET | — | Server-Sent Events (SSE) real-time stream |
-| `/api/probe` | POST | `{"hosts": ["api.example.com"]}` | HTTP alive probe & banner capture |
-| `/api/audit/cname` | POST | `{"hosts": ["dev.example.com"]}` | Dangling CNAME takeover audit |
-| `/api/advanced/permutations` | POST | `{"domain": "example.com", "seeds": [...]}` | Dynamic subdomain mutation scan |
-| `/api/advanced/nested` | POST | `{"domain": "example.com", "hosts": [...]}` | Multi-tenant recursive sub-zone discovery |
-| `/api/advanced/shodan` | POST | `{"ips": ["1.2.3.4"]}` | Shodan InternetDB open port harvester |
-| `/api/advanced/axfr` | POST | `{"domain": "example.com"}` | Authoritative nameserver AXFR audit |
+| `/api/batch/<batch_id>` | GET | — | Polls batch queue progress & totals |
+| `/api/batch/<batch_id>/subdomains` | GET | — | Streams/retrieves discovered batch subdomains |
+| `/api/batch/live-check` | POST | `{"hosts": ["a.example.com"], "mode": "http"}` | Runs DNS or HTTP liveness checks on batch targets |
+| `/api/probe` | POST | `{"hosts": ["api.example.com"]}` | HTTP alive probe, cookies & multi-layer WAF detection |
+| `/api/audit/cname` | POST | `{"hosts": ["dev.example.com"]}` | Dangling CNAME takeover audit (74+ signatures) |
+| `/api/audit/axfr` | POST | `{"domain": "example.com"}` | Authoritative nameserver AXFR audit |
+| `/api/permutations/generate` | POST | `{"domain": "example.com", "seeds": [...]}` | Generates mutation candidates |
+| `/api/permutations/scan` | POST | `{"domain": "example.com", "seeds": [...]}` | Generates and actively resolves mutations |
+| `/api/nested/scan` | POST | `{"domain": "example.com", "hosts": [...]}` | Multi-tenant recursive sub-zone discovery |
+| `/api/shodan/free` | POST | `{"domain": "example.com", "ips": ["1.2.3.4"]}` | Shodan InternetDB open port harvester |
+| `/api/graph/data` | POST | `{"domain": "example.com", "results": [...]}` | Generates 3D topology graph nodes & links |
 | `/api/history` | GET | `?domain=example.com` | Lists historical scans from SQLite |
 | `/api/history/diff` | GET | `?old_id=<id>&new_id=<id>` | Calculates added / removed / persistent attack surface |
 | `/api/download/zip` | GET | — | Downloads clean project ZIP archive |

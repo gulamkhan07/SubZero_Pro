@@ -43,8 +43,8 @@ subzero.bat -d example.com
 
 ## 🎯 Top 10 Real-World Recon Commands (Copy & Paste)
 
-### 1. ⚡ Fast Passive Recon (Default 7 Fast Engines)
-Sabhi fast passive engines (Subfinder, crt.sh, SSLMate, RapidDNS, HackerTarget, AlienVault OTX, URLScan) se subdomains khojein:
+### 1. ⚡ Fast Passive Recon (Default 10 Fast Engines)
+Sabhi fast passive engines (Subfinder, Subdomain Center, crt.sh, SSLMate, RapidDNS, HackerTarget, AlienVault OTX, URLScan, Anubis DB, ThreatMiner) se subdomains khojein:
 ```bash
 subzero.bat -d example.com
 ```
@@ -101,10 +101,10 @@ subzero.bat -d example.com --ip-intel
 
 ---
 
-### 8. 📜 Historical Archive Miner (Wayback Machine + AlienVault)
-Puraane URLs, sensitive leaked files (`.env`, `.git`, `.sql`, `.bak`), API endpoints aur parameter URLs (`?token=`, `?id=`) extract karein:
+### 8. 🔥 Deep Recon: AXFR, TLS SAN, True Origin Bypass & PTR Sweep
+Open DNS zone transfers (AXFR), TLS certificates, direct Origin bypass verification aur `/24` reverse-DNS sweeps ek saath chalayein:
 ```bash
-subzero.bat -d example.com --archive
+subzero.bat -d example.com -r --axfr --tls-san --verify-origin --ptr-sweep
 ```
 
 ---
@@ -171,8 +171,11 @@ Agar aap kisi ek tool ko band karna chahte hain:
 | `--no-sslmate` | SSLMate CertSpotter skip karo |
 | `--no-rapiddns` | RapidDNS ko band rakho |
 | `--no-hackertarget` | HackerTarget skip karo |
+| `--no-subdomain-center` | Subdomain Center call mat karo |
 | `--no-otx` | AlienVault OTX call mat karo |
 | `--no-urlscan` | URLScan.io skip karo |
+| `--no-anubis` | Anubis DB skip karo |
+| `--no-threatminer` | ThreatMiner skip karo |
 
 ---
 
@@ -182,6 +185,7 @@ Agar aap kisi ek tool ko band karna chahte hain:
 | `-a` | `--active` | Active DNS wordlist brute-forcing enable karein | `-a` |
 | `-w` | `--wordlist` | Wordlist size (`100`, `1000`, `5000`, `20000`) ya file path | `-w 5000` |
 | `-t` | `--threads` | Concurrent active worker threads (Default: `500`) | `-t 300` |
+| `--rate` | *(none)* | Max DNS queries per second cap (Default: `150`) | `--rate 100` |
 | `--permute` | *(none)* | Discovered subdomains par mutation algorithm chalayein | `--permute` |
 | `--nested` | *(none)* | Multi-tenant SaaS & multi-level subzones discover karein | `--nested` |
 
@@ -191,7 +195,7 @@ Agar aap kisi ek tool ko band karna chahte hain:
 ### 5. DNS Resolution & Dead Domain Elimination
 | Flag | Alternative | Description | Example |
 | :--- | :--- | :--- | :--- |
-| `-r` | `--resolve` | 11 Public Tier-1 Resolvers par verify karein | `-r` |
+| `-r` | `--resolve` | 10 Public Tier-1 Resolvers par verify karein | `-r` |
 | `--resolver` | *(none)* | Kisi specific resolver se test karein (`cloudflare`, `google`) | `--resolver google` |
 | `--only-resolved` | *(none)* | Output me sirf confirmed ALIVE subdomains dikhayein | `--only-resolved` |
 
@@ -200,10 +204,16 @@ Agar aap kisi ek tool ko band karna chahte hain:
 ### 6. Security Auditing Modules
 | Flag | Description | Output Details |
 | :--- | :--- | :--- |
-| `--cname` | Dangling CNAME audit (Subdomain Takeover) | AWS S3, GitHub, Azure, Shopify orphaned pointers |
-| `--probe` | HTTP/HTTPS web services prober | HTTP Status (`200`, `403`), HTML Title, Server Banner |
-| `--ip-intel` | IP classification | Direct Origin Server vs Cloudflare / CloudFront / Akamai |
-| `--archive` | Historical URL Mining | `.env`, `.git`, `.sql`, API endpoints, parameters (`?token=`) |
+| `--axfr` | Open DNS Zone Transfer audit | Authoritative nameservers AXFR exposure check |
+| `--cname` | Dangling CNAME audit (Subdomain Takeover) | 74+ cloud/SaaS fingerprints + NXDOMAIN detection |
+| `--probe` | HTTP/HTTPS prober & WAF detector | HTTP status, title, banners, cookies, challenge pages & WAF layers |
+| `--probe-rate` | HTTP probe rate cap | Thread-safe QPS limiter with micro-jitter (default `15`) |
+| `--ip-intel` | IP, ASN & GeoIP classification | Direct Origin vs 53 WAF/CDN providers + Team Cymru ASN/Country |
+| `--tls-san` | TLS SAN certificate scraper | Ports 443/8443 SSL certificates se naye hostnames |
+| `--wildcard` | Wildcard catch-all detection | Random probes se false-positive wildcard IPs filter |
+| `--verify-origin` | Origin WAF-bypass check | Candidate Origin IPs par `Host` header direct probe |
+| `--ptr-sweep` | Reverse-DNS `/24` sweep | Candidate Origin IPs ke neighbor subnet PTR lookups |
+| `--no-shodan-free` | Disable Shodan InternetDB | Free InternetDB auto-enrichment band karein |
 
 ---
 
@@ -214,6 +224,7 @@ Agar aap kisi ek tool ko band karna chahte hain:
 | `-o` | `--output` | Plaintext list export karein | `-o subs.txt` |
 | `-oJ` | `--json` | Full structured JSON report save karein | `-oJ report.json` |
 | `-oCSV` | `--csv` | Audit spreadsheet CSV save karein | `-oCSV report.csv` |
+| `--shodan-json` | *(none)* | 1:1 Shodan Domain API JSON save karein | `--shodan-json shodan.json` |
 | `-v` | `--verbose` | Live debug telemetry aur DNS logs dikhayein | `-v` |
 | `--no-color` | *(none)* | Terminal ANSI colors disable karein | `--no-color` |
 
@@ -311,7 +322,7 @@ subzero.bat --update-intel
    ```
 2. **Bug Bounty Hunt ke liye maximum coverage**:
    ```bash
-   subzero.bat -d target.com -a -w 5000 -r --cname --probe --archive -oCSV audit.csv
+   subzero.bat -d target.com -a -w 5000 -r --axfr --cname --probe --tls-san --verify-origin -oCSV audit.csv
    ```
 
 ---
