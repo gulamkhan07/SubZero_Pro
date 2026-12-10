@@ -158,36 +158,45 @@ async def _async_resolve_host(host: str, resolver: dns.asyncresolver.Resolver, s
             latency = round((time.time() - t0) * 1000, 1)
             return host, "error", [], latency, str(exc)
 
+_DOH_ENDPOINTS: Tuple[str, ...] = (
+    "https://dns.google/resolve",
+    "https://cloudflare-dns.com/dns-query",
+)
+
+
 def _resolve_single_host(
     cand: str,
     session: Any,
     limiter: Optional[_TokenBucketRateLimiter] = None,
 ) -> Tuple[str, str, List[str]]:
     """
-    Resolves a candidate domain using Anycast DoH (port 443) with native OS socket fallback.
-    Immune to ISP port 53 UDP blocking and packet drops.
-    Optionally rate-limited via a shared TokenBucket to prevent upstream 429s.
+    Resolves a candidate domain using Anycast DoH (port 443) across Google & Cloudflare
+    with automatic DoH failover to prevent single-provider 429 stalls and unencrypted
+    OS DNS leaks, falling back to native OS socket only if all DoH endpoints are unreachable.
     """
     # Honour the global rate limiter before issuing any network call
     if limiter is not None:
         limiter.acquire()
 
-    # Tier 1: Anycast Google DoH (Fast HTTP connection pooling)
+    # Tier 1: Encrypted Anycast DoH with dual-provider failover (Google <-> Cloudflare)
     if session:
-        try:
-            r = session.get(f"https://dns.google/resolve?name={cand}&type=A", timeout=1.5)
-            if r.status_code == 200:
-                d = r.json()
-                if d.get("Answer"):
-                    ips = [a["data"] for a in d["Answer"] if a.get("type") == 1]
-                    if ips:
-                        return cand, "resolved", ips
-                if d.get("Status") == 3 or (d.get("Status") == 0 and not d.get("Answer")):
-                    return cand, "nxdomain", []
-        except Exception:
-            pass
+        start_idx = sum(ord(ch) for ch in cand) % len(_DOH_ENDPOINTS)
+        ordered_endpoints = (_DOH_ENDPOINTS[start_idx], _DOH_ENDPOINTS[(start_idx + 1) % len(_DOH_ENDPOINTS)])
+        for endpoint in ordered_endpoints:
+            try:
+                r = session.get(f"{endpoint}?name={cand}&type=A", timeout=1.5)
+                if r.status_code == 200:
+                    d = r.json()
+                    if d.get("Answer"):
+                        ips = [a["data"] for a in d["Answer"] if a.get("type") == 1]
+                        if ips:
+                            return cand, "resolved", ips
+                    if d.get("Status") in (0, 3):
+                        return cand, "nxdomain", []
+            except Exception:
+                continue
 
-    # Tier 2: Native OS socket resolution (WinSock / libc)
+    # Tier 2: Native OS socket resolution only when all DoH endpoints are unreachable
     try:
         r = socket.getaddrinfo(cand, None)
         ips = sorted({x[4][0] for x in r if x and len(x) > 4 and ":" not in x[4][0]})
@@ -283,7 +292,7 @@ def dns_brute_force(
     import requests
     from requests.adapters import HTTPAdapter
     session = requests.Session()
-    adapter = HTTPAdapter(pool_connections=effective_workers, pool_maxsize=effective_workers, max_retries=1)
+    adapter = HTTPAdapter(pool_connections=effective_workers, pool_maxsize=effective_workers, max_retries=0)
     session.mount("https://", adapter)
     session.headers.update({"Accept": "application/dns-json"})
 

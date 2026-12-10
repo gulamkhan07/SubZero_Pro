@@ -119,8 +119,8 @@
             </div>
           </div>
           <div class="toggle-row">
-            <label class="engine-chip">
-              <input id="source-subfinder" type="checkbox" checked>
+            <label class="engine-chip" title="Fast passive preset (automatically covered when Subfinder Deep is checked)">
+              <input id="source-subfinder" type="checkbox">
               <span class="chip-dot"></span>
               <span class="chip-label">Subfinder Fast</span>
             </label>
@@ -178,6 +178,16 @@
               <input id="source-threatminer" type="checkbox" checked>
               <span class="chip-dot"></span>
               <span class="chip-label">ThreatMiner</span>
+            </label>
+            <label class="engine-chip">
+              <input id="source-commoncrawl" type="checkbox" checked>
+              <span class="chip-dot"></span>
+              <span class="chip-label">CommonCrawl</span>
+            </label>
+            <label class="engine-chip">
+              <input id="source-wayback" type="checkbox" checked>
+              <span class="chip-dot"></span>
+              <span class="chip-label">Wayback Machine</span>
             </label>
 
             <!-- Active DNS Brute-Force Chip Group -->
@@ -493,8 +503,8 @@
             </div>
           </div>
           <div class="toggle-row">
-            <label class="engine-chip">
-              <input id="batch-source-subfinder" type="checkbox" checked>
+            <label class="engine-chip" title="Fast passive preset (automatically covered when Subfinder Deep is checked)">
+              <input id="batch-source-subfinder" type="checkbox">
               <span class="chip-dot"></span>
               <span class="chip-label">Subfinder Fast</span>
             </label>
@@ -552,6 +562,16 @@
               <input id="batch-source-threatminer" type="checkbox" checked>
               <span class="chip-dot"></span>
               <span class="chip-label">ThreatMiner</span>
+            </label>
+            <label class="engine-chip">
+              <input id="batch-source-commoncrawl" type="checkbox" checked>
+              <span class="chip-dot"></span>
+              <span class="chip-label">CommonCrawl</span>
+            </label>
+            <label class="engine-chip">
+              <input id="batch-source-wayback" type="checkbox" checked>
+              <span class="chip-dot"></span>
+              <span class="chip-label">Wayback Machine</span>
             </label>
 
             <!-- Batch Active DNS Brute-Force Chip Group -->
@@ -1360,6 +1380,7 @@
 
     let activeJobId = null;
     let pollTimer = null;
+    let isScanPollInFlight = false;
     let clockTimer = null;
     let tickerTimer = null;
     let elapsedSeconds = 0;
@@ -1603,7 +1624,7 @@
         'source-subfinder', 'source-subfinder_all', 'source-crtsh',
         'source-rapiddns', 'source-hackertarget', 'source-sslmate',
         'source-amass', 'source-otx', 'source-urlscan', 'source-subdomain_center',
-        'source-anubis', 'source-threatminer'
+        'source-anubis', 'source-threatminer', 'source-commoncrawl', 'source-wayback'
       ];
       ids.forEach(id => {
         const el = document.getElementById(id);
@@ -1632,6 +1653,8 @@
       if (document.getElementById('source-subdomain_center') && document.getElementById('source-subdomain_center').checked) sources.push('subdomain_center');
       if (document.getElementById('source-anubis') && document.getElementById('source-anubis').checked) sources.push('anubis');
       if (document.getElementById('source-threatminer') && document.getElementById('source-threatminer').checked) sources.push('threatminer');
+      if (document.getElementById('source-commoncrawl') && document.getElementById('source-commoncrawl').checked) sources.push('commoncrawl');
+      if (document.getElementById('source-wayback') && document.getElementById('source-wayback').checked) sources.push('wayback');
 
       const wordlistVal = document.getElementById('active-wordlist') ? document.getElementById('active-wordlist').value : '5000';
       let activeDns = document.getElementById('active-dns') ? document.getElementById('active-dns').checked : false;
@@ -1648,7 +1671,9 @@
       }
 
       // Reset state & start dynamic HUD
-      if (pollTimer) clearInterval(pollTimer);
+      if (pollTimer) clearTimeout(pollTimer);
+      pollTimer = null;
+      isScanPollInFlight = false;
       activeJobId = null;
       currentResults = [];
       filterInput.value = '';
@@ -1710,14 +1735,14 @@
 
         if (data.logs && data.logs.length > 0) {
           appendTerminalLogs(data.logs);
-          lastLogIndex += data.logs.length;
         }
+        lastLogIndex = (typeof data.next_since === 'number') ? data.next_since : (lastLogIndex + (data.logs ? data.logs.length : 0));
 
         if (data.status === 'completed') {
           handleJobCompleted(data);
         } else {
           setStatus('loading', data.progress || 'Scanning passive & active sources...');
-          pollTimer = setInterval(checkJobStatus, 350);
+          scheduleNextPoll(350);
         }
       } catch (err) {
         cleanupScanState();
@@ -1725,20 +1750,34 @@
       }
     }
 
-    async function checkJobStatus() {
+    function scheduleNextPoll(delayMs = 350) {
+      if (pollTimer) clearTimeout(pollTimer);
       if (!activeJobId) return;
+      pollTimer = setTimeout(checkJobStatus, delayMs);
+    }
+
+    async function checkJobStatus() {
+      if (!activeJobId || isScanPollInFlight) return;
+      isScanPollInFlight = true;
+      const pollingJobId = activeJobId;
 
       try {
-        const res = await fetch(`/api/scan/${activeJobId}?since=${lastLogIndex}`);
+        const res = await fetch(`/api/scan/${pollingJobId}?since=${lastLogIndex}`);
         const data = await res.json();
 
         if (!res.ok) {
           throw new Error(data.error || 'Job check failed.');
         }
 
-        // Live Log Stream (delta fetch)
+        if (activeJobId !== pollingJobId) return;
+
+        // Live Log Stream (server-authoritative offset prevents overlap/overshoot)
         if (data.logs && data.logs.length > 0) {
           appendTerminalLogs(data.logs);
+        }
+        if (typeof data.next_since === 'number') {
+          lastLogIndex = data.next_since;
+        } else if (data.logs && data.logs.length > 0) {
           lastLogIndex += data.logs.length;
         }
 
@@ -1766,7 +1805,7 @@
         }
 
         if (data.status === 'completed') {
-          clearInterval(pollTimer);
+          if (pollTimer) clearTimeout(pollTimer);
           pollTimer = null;
           hudProgressFill.style.width = '100%';
           setTimeout(() => handleJobCompleted(data), 350);
@@ -1775,16 +1814,20 @@
           setStatus('idle', 'Scan was cancelled.');
         } else {
           setStatus('loading', data.progress || 'Scanning selected engines...');
+          scheduleNextPoll(350);
         }
       } catch (err) {
         cleanupScanState();
         setStatus('error', 'Error monitoring scan: ' + err.message);
+      } finally {
+        isScanPollInFlight = false;
       }
     }
 
     function cleanupScanState() {
-      if (pollTimer) clearInterval(pollTimer);
+      if (pollTimer) clearTimeout(pollTimer);
       pollTimer = null;
+      isScanPollInFlight = false;
       stopClock();
       stopTicker();
       scanBtn.disabled = false;
@@ -1809,6 +1852,10 @@
     function handleJobCompleted(data) {
       if (data.logs && data.logs.length > 0) {
         appendTerminalLogs(data.logs);
+      }
+      if (typeof data.next_since === 'number') {
+        lastLogIndex = data.next_since;
+      } else if (data.logs && data.logs.length > 0) {
         lastLogIndex += data.logs.length;
       }
       if (data.total_logs !== undefined) {
@@ -2718,7 +2765,8 @@
         'batch-source-subfinder', 'batch-source-subfinder_all', 'batch-source-crtsh',
         'batch-source-rapiddns', 'batch-source-hackertarget', 'batch-source-sslmate',
         'batch-source-amass', 'batch-source-otx', 'batch-source-urlscan',
-        'batch-source-subdomain_center', 'batch-source-anubis', 'batch-source-threatminer'
+        'batch-source-subdomain_center', 'batch-source-anubis', 'batch-source-threatminer',
+        'batch-source-commoncrawl', 'batch-source-wayback'
       ];
       ids.forEach(id => {
         const el = document.getElementById(id);
@@ -2754,6 +2802,8 @@
       if (document.getElementById('batch-source-subdomain_center') && document.getElementById('batch-source-subdomain_center').checked) sources.push('subdomain_center');
       if (document.getElementById('batch-source-anubis') && document.getElementById('batch-source-anubis').checked) sources.push('anubis');
       if (document.getElementById('batch-source-threatminer') && document.getElementById('batch-source-threatminer').checked) sources.push('threatminer');
+      if (document.getElementById('batch-source-commoncrawl') && document.getElementById('batch-source-commoncrawl').checked) sources.push('commoncrawl');
+      if (document.getElementById('batch-source-wayback') && document.getElementById('batch-source-wayback').checked) sources.push('wayback');
 
       const activeDns = document.getElementById('batch-active-dns') ? document.getElementById('batch-active-dns').checked : false;
       const activeWordlist = document.getElementById('batch-active-wordlist') ? document.getElementById('batch-active-wordlist').value : '5000';

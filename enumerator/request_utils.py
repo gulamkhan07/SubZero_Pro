@@ -21,10 +21,10 @@ _session = None
 _session_lock = threading.Lock()
 
 USER_AGENTS = [
-    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36',
-    'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0',
-    'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15',
-    'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0',
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15',
+    'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
 ]
 
 
@@ -134,6 +134,22 @@ def _diagnose_exception(exc: Exception, timeout: float = 15.0) -> str:
 # Retry with exponential backoff + jitter
 # ---------------------------------------------------------------------------
 
+def _compute_retry_sleep(resp, attempt: int, base_delay: float, max_delay: float) -> float:
+    """Computes sleep duration before retrying, honoring numeric Retry-After headers on 429/503."""
+    if resp is not None and getattr(resp, 'status_code', None) in (429, 503):
+        try:
+            headers_obj = getattr(resp, 'headers', None)
+            raw_ra = headers_obj.get('Retry-After') if headers_obj is not None else None
+            if raw_ra is not None and isinstance(raw_ra, (str, int, float)):
+                parsed = float(str(raw_ra).strip())
+                if parsed > 0:
+                    return min(max(max_delay, 20.0), max(1.0, parsed))
+        except (ValueError, TypeError):
+            pass
+    delay = min(base_delay * (2 ** attempt), max_delay)
+    return delay + random.uniform(0, delay * 0.3)
+
+
 def retry_request(
     url: str,
     provider: str,
@@ -160,8 +176,11 @@ def retry_request(
     session = get_session()
     if headers is None:
         headers = {}
+    else:
+        headers = dict(headers)
     if 'User-Agent' not in headers:
         headers['User-Agent'] = random_user_agent()
+    headers.setdefault('Accept-Language', 'en-US,en;q=0.9')
 
     last_exc = None
     last_diagnostic = ""
@@ -180,16 +199,12 @@ def retry_request(
 
             if resp.status_code == 429:
                 last_diagnostic = "API rate limit reached (HTTP 429 Too Many Requests)"
-                delay = min(base_delay * (2 ** attempt), max_delay)
-                jitter = random.uniform(0, delay * 0.3)
-                time.sleep(delay + jitter)
+                time.sleep(_compute_retry_sleep(resp, attempt, base_delay, max_delay))
                 continue
 
-            if resp.status_code in (500, 502, 503, 504):
+            if resp.status_code in (500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 530):
                 last_diagnostic = f"Remote server temporarily unavailable (HTTP {resp.status_code})"
-                delay = min(base_delay * (2 ** attempt), max_delay)
-                jitter = random.uniform(0, delay * 0.3)
-                time.sleep(delay + jitter)
+                time.sleep(_compute_retry_sleep(resp, attempt, base_delay, max_delay))
                 continue
 
             # Other status codes (301, 403, 404 etc) — return as-is, no retry

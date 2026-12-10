@@ -14,7 +14,7 @@ import uuid
 
 from services.job_manager import JOBS, JOBS_LOCK, PROJECT_META
 from services.scan_engine import _run_scan, _CPU_COUNT
-from enumerator.providers import DEFAULT_PROVIDER_ORDER, DEFAULT_PASSIVE_PROVIDERS, TOOL_ALIASES
+from enumerator.providers import DEFAULT_PROVIDER_ORDER, DEFAULT_PASSIVE_PROVIDERS, EXTRA_PROVIDER_ORDER, TOOL_ALIASES
 from enumerator.history_store import get_conn
 
 BATCH_JOBS: Dict[str, Dict[str, Any]] = {}
@@ -47,14 +47,15 @@ def _run_batch(batch_id: str, domains: List[str], config: Dict[str, Any]) -> Non
                     'count': 0
                 }
 
+        allowed_order = tuple(DEFAULT_PROVIDER_ORDER) + tuple(EXTRA_PROVIDER_ORDER)
         requested = config.get('sources')
         if requested is None:
-            selected = list(DEFAULT_PROVIDER_ORDER)
+            selected = list(DEFAULT_PROVIDER_ORDER) + list(EXTRA_PROVIDER_ORDER)
         else:
             if isinstance(requested, str):
                 requested = [requested]
             requested = [TOOL_ALIASES.get(s.strip().lower(), s.strip().lower()) for s in requested if isinstance(s, str)]
-            selected = [name for name in DEFAULT_PROVIDER_ORDER if name in requested]
+            selected = [name for name in allowed_order if name in requested]
 
         active_dns = bool(config.get('active_dns', False))
         active_wordlist = str(config.get('active_wordlist', '5000')).strip()

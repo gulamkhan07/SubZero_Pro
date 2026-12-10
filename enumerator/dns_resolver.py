@@ -127,8 +127,20 @@ def _query_resolver_single(
             except Exception:
                 pass
         return {"status": "noanswer", "name": name, "provider": provider, "ip": ip}
-    except dns.resolver.NXDOMAIN:
-        return {"status": "nxdomain", "name": name, "provider": provider, "ip": ip}
+    except dns.resolver.NXDOMAIN as exc:
+        dangling_cname = ""
+        try:
+            cname_obj = exc.canonical_name
+            if cname_obj:
+                cname_str = cname_obj.to_text().rstrip('.').lower()
+                if cname_str and cname_str != host.strip().lower().rstrip('.'):
+                    dangling_cname = cname_str
+        except Exception:
+            pass
+        res = {"status": "nxdomain", "name": name, "provider": provider, "ip": ip}
+        if dangling_cname:
+            res["cname"] = dangling_cname
+        return res
     except (dns.resolver.Timeout, dns.resolver.LifetimeTimeout):
         if provider in ("Cloudflare", "Google"):
             try:
@@ -138,10 +150,10 @@ def _query_resolver_single(
                 if resp.status_code == 200:
                     d = resp.json()
                     st = d.get("Status")
+                    answers = d.get("Answer", [])
+                    cnames = [a["data"].rstrip(".").lower() for a in answers if a.get("type") == 5 and a.get("data")]
                     if st == 0:
-                        answers = d.get("Answer", [])
                         ips = [a["data"] for a in answers if a.get("type") == 1]
-                        cnames = [a["data"].rstrip(".") for a in answers if a.get("type") == 5]
                         if ips or cnames:
                             return {
                                 "status": "resolved",
@@ -154,7 +166,10 @@ def _query_resolver_single(
                                 "latency_ms": round((time.time() - t0) * 1000, 1)
                             }
                     elif st == 3:
-                        return {"status": "nxdomain", "name": name, "provider": provider, "ip": ip}
+                        res = {"status": "nxdomain", "name": name, "provider": provider, "ip": ip}
+                        if cnames:
+                            res["cname"] = cnames[0]
+                        return res
             except Exception:
                 pass
         return {"status": "timeout", "name": name, "provider": provider, "ip": ip}
@@ -196,6 +211,7 @@ def check_domain_multi_resolver(
 
     target_mode = (specific_resolver or "all").strip().lower()
     tested_resolvers: List[str] = []
+    dangling_cname = ""
 
     # 1. System OS Only mode
     if target_mode == "system":
@@ -272,6 +288,8 @@ def check_domain_multi_resolver(
                     tested_resolvers.append(cfg["name"])
                     continue
                 tested_resolvers.append(res.get("name", cfg["name"]))
+                if not dangling_cname and res.get("cname"):
+                    dangling_cname = str(res["cname"]).rstrip('.').lower()
                 if res.get("status") == "resolved" and not resolved_res:
                     resolved_res = res
                     # Cancel any pending unstarted queries in this batch
@@ -358,7 +376,9 @@ def check_domain_multi_resolver(
             pass
 
     # Unresolved / Dead summary
-    if target_mode != "all":
+    if dangling_cname:
+        summary_msg = f"Dead (NXDOMAIN) -> Dangling CNAME: {dangling_cname}"
+    elif target_mode != "all":
         summary_msg = f"Dead / Unresolved via {target_mode.title()} (Queried {len(tested_resolvers)} resolver endpoints)"
     else:
         providers_list = ["Cloudflare", "Google", "OpenDNS", "Quad9", "AdGuard", "Control D", "Level3", "System"]
@@ -371,8 +391,8 @@ def check_domain_multi_resolver(
         "provider": target_mode if target_mode != "all" else None,
         "resolver_ip": None,
         "ips": [],
-        "cname": "",
-        "record_type": None,
+        "cname": dangling_cname,
+        "record_type": "CNAME" if dangling_cname else None,
         "tested_count": len(tested_resolvers),
         "checked_resolvers": tested_resolvers,
         "dead_confirmed": True,

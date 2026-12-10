@@ -18,9 +18,13 @@ from typing import List, Set, Dict, Any
 from enumerator.providers import (
     DEFAULT_PROVIDER_ORDER,
     DEFAULT_PASSIVE_PROVIDERS,
+    EXTRA_PROVIDER_ORDER,
+    EXTRA_PROVIDERS,
     TOOL_ALIASES,
     PROVIDERS,
+    compute_subfinder_excludes,
     resolve_binary,
+    subfinder_exclude_scope,
 )
 from enumerator.normalizer import normalize_subdomains, valid_domain
 from enumerator.active_scanner import dns_brute_force
@@ -215,10 +219,24 @@ def run_cli_scan(
         except Exception as exc:
             errors.append(f"wildcard_detector: {exc}")
 
+    effective_sources = list(sources)
+    if 'subfinder_all' in effective_sources and 'subfinder' in effective_sources:
+        effective_sources = [s for s in effective_sources if s != 'subfinder']
+        source_counts['subfinder'] = 0
+        if verbose:
+            log_info("[subfinder] Superseded by subfinder_all to avoid duplicate API collisions", silent)
+
+    sf_excludes = compute_subfinder_excludes(effective_sources)
+
     def _execute_provider(name: str):
         t0 = time.time()
         try:
-            values, err, cnt = PROVIDERS[name](domain)
+            provider_fn = PROVIDERS[name] if name in PROVIDERS else EXTRA_PROVIDERS[name]
+            if name in ('subfinder', 'subfinder_all') and sf_excludes:
+                with subfinder_exclude_scope(sf_excludes):
+                    values, err, cnt = provider_fn(domain)
+            else:
+                values, err, cnt = provider_fn(domain)
             dur = round(time.time() - t0, 2)
             if verbose:
                 if err:
@@ -230,9 +248,9 @@ def run_cli_scan(
             return name, [], str(exc), 0
 
     # 3. Passive Enumeration Pool
-    total_workers = min(len(sources), 10) or 1
+    total_workers = min(len(effective_sources), 10) or 1
     with ThreadPoolExecutor(max_workers=total_workers) as pool:
-        futures = [pool.submit(_execute_provider, name) for name in sources]
+        futures = [pool.submit(_execute_provider, name) for name in effective_sources]
         for future in as_completed(futures):
             name, values, err, cnt = future.result()
             source_counts[name] = cnt
@@ -1021,12 +1039,12 @@ def main(argv=None):
         for s in args.sources.split(','):
             s_name = s.strip().lower()
             alias = TOOL_ALIASES.get(s_name, s_name)
-            if alias in PROVIDERS:
+            if alias in PROVIDERS or alias in EXTRA_PROVIDERS:
                 selected_sources.append(alias)
             else:
                 log_warn(f"Unknown source '{s_name}' ignored.", args.silent)
     else:
-        selected_sources = list(DEFAULT_PASSIVE_PROVIDERS)
+        selected_sources = list(DEFAULT_PASSIVE_PROVIDERS) + list(EXTRA_PROVIDER_ORDER)
 
     # Amass is kept separate by default, only added if explicitly passed via --amass or -all/--deep
     if (getattr(args, 'amass', False) or args.deep) and 'amass' not in selected_sources:
@@ -1046,7 +1064,7 @@ def main(argv=None):
                     excluded.add(alias)
 
     # Check individual toggle flags (--no-subfinder, --no-urlscan, etc.)
-    for tool in DEFAULT_PROVIDER_ORDER:
+    for tool in tuple(DEFAULT_PROVIDER_ORDER) + tuple(EXTRA_PROVIDER_ORDER):
         flag_name = f"no_{tool.replace('-', '_')}"
         if getattr(args, flag_name, False):
             excluded.add(tool)

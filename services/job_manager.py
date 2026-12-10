@@ -83,12 +83,18 @@ def _add_log(job: Dict[str, Any], msg: str) -> None:
         job['logs'].append(entry)
         job['total_log_count'] = job.get('total_log_count', 0) + 1
         if len(job['logs']) > 10000:
+            trimmed = len(job['logs']) - 5000
             job['logs'] = job['logs'][-5000:]
+            job['log_base_offset'] = job.get('log_base_offset', 0) + trimmed
 
 
 def _job_view(job: Dict[str, Any], include_results: bool = True, since: int = 0) -> Dict[str, Any]:
     """Generates a serialized view of a job for JSON API status responses."""
     all_logs = job.get('logs', [])
+    base_offset = int(job.get('log_base_offset', 0) or 0)
+    rel_since = max(0, int(since or 0) - base_offset)
+    sliced_logs = all_logs[rel_since:] if rel_since < len(all_logs) else []
+    next_since = base_offset + len(all_logs)
     data = {
         'id': job['id'], 'domain': job['domain'], 'status': job['status'],
         'developed_by': PROJECT_META['developed_by'],
@@ -103,8 +109,9 @@ def _job_view(job: Dict[str, Any], include_results: bool = True, since: int = 0)
             'dns_ips': [],
             'waf_provider': 'Direct Server'
         },
-        'logs': all_logs[since:] if since < len(all_logs) else [],
-        'total_logs': job.get('total_log_count', len(all_logs)),
+        'logs': sliced_logs,
+        'next_since': next_since,
+        'total_logs': job.get('total_log_count', next_since),
         'wildcard_dns': job.get('wildcard_dns'),
         'axfr_audit': job.get('axfr_audit'),
     }

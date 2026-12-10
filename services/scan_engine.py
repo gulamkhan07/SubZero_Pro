@@ -19,7 +19,12 @@ from services.job_manager import (
     CACHE,
     _add_log,
 )
-from enumerator.providers import PROVIDERS
+from enumerator.providers import (
+    PROVIDERS,
+    EXTRA_PROVIDERS,
+    compute_subfinder_excludes,
+    subfinder_exclude_scope,
+)
 from enumerator.normalizer import normalize_subdomains, clean
 from enumerator.active_scanner import dns_brute_force
 from enumerator.history_store import save_scan_history
@@ -38,6 +43,33 @@ logger = logging.getLogger('subzero')
 
 _CPU_COUNT = os.cpu_count() or 4
 SCAN_EXECUTOR = ThreadPoolExecutor(max_workers=min(2, _CPU_COUNT))
+
+
+def _prioritize_ips_for_recon(results: List[Dict[str, Any]]) -> Dict[str, List[str]]:
+    """Deterministically separates and prioritizes Direct/Origin IPs ahead of CDN proxy IPs."""
+    origin_ips = sorted({
+        r.get('primary_ip') for r in results
+        if r.get('is_origin') and r.get('primary_ip') and not r.get('is_wildcard_catchall')
+    })
+    origin_set = set(origin_ips)
+    non_cdn_ips = sorted({
+        ip for r in results
+        if not r.get('is_wildcard_catchall') and not r.get('is_cdn')
+        for ip in r.get('dns_ips', []) if ip and ip not in origin_set
+    })
+    non_cdn_set = origin_set | set(non_cdn_ips)
+    cdn_ips = sorted({
+        ip for r in results
+        if not r.get('is_wildcard_catchall')
+        for ip in r.get('dns_ips', []) if ip and ip not in non_cdn_set
+    })
+    direct_priority = origin_ips + non_cdn_ips
+    all_prioritized = direct_priority + cdn_ips
+    return {
+        'origin_ips': origin_ips,
+        'tls_targets': direct_priority if direct_priority else all_prioritized,
+        'all_prioritized': all_prioritized,
+    }
 
 
 def _enrich_subdomain_record(item: Dict[str, Any], dns_res: Dict[str, Any], wc_info: Dict[str, Any]) -> None:
@@ -210,24 +242,54 @@ def _run_scan(job_id: str, selected: List[str]) -> None:
         except Exception as exc:
             _add_log(job, f"[!] AXFR pre-flight notice: {exc}")
 
-        # Harvest authoritative DNS records for Shodan 1:1 schema
+        # Harvest authoritative DNS records for Shodan 1:1 schema & stealth host extraction
         try:
             _add_log(job, "[*] Harvesting authoritative DNS infrastructure records (MX, NS, SOA, TXT, DMARC)...")
             apex_records = fetch_domain_apex_records(main_target, timeout=3.0, specific_resolver=selected_res)
             job['apex_records'] = apex_records
             if apex_records:
+                import re as _re
                 types_found = list(dict.fromkeys(r['type'] for r in apex_records))
                 _add_log(job, f"[DNS-INTEL] Captured {len(apex_records)} authoritative records ({', '.join(types_found)})")
+                host_pat = _re.compile(r'(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+' + _re.escape(main_target), _re.IGNORECASE)
+                raw_apex_hosts = []
+                for rec in apex_records:
+                    raw_apex_hosts.extend(host_pat.findall(str(rec.get('value', ''))))
+                    opts = rec.get('options') or {}
+                    if isinstance(opts, dict) and opts.get('hostmaster'):
+                        raw_apex_hosts.extend(host_pat.findall(str(opts.get('hostmaster'))))
+                apex_subs = [h for h in normalize_subdomains(raw_apex_hosts, main_target) if h != main_target]
+                if apex_subs:
+                    for h in apex_subs:
+                        found_by.setdefault(h, set()).add('dns-apex')
+                    counts['dns-apex'] = len(apex_subs)
+                    _add_log(job, f"[DNS-INTEL] Extracted {len(apex_subs)} subdomain(s) passively from MX/NS/SOA/TXT records.")
         except Exception as exc:
             _add_log(job, f"[!] Apex DNS harvest notice: {exc}")
 
     # 3. Concurrent Passive & Active Discovery
+    effective_selected = list(selected)
+    if 'subfinder_all' in effective_selected and 'subfinder' in effective_selected:
+        effective_selected = [s for s in effective_selected if s != 'subfinder']
+        counts['subfinder'] = 0
+        _add_log(job, "[subfinder] Merged into subfinder_all (52-source superset) to eliminate duplicate API collisions.")
+
+    sf_excludes = compute_subfinder_excludes(effective_selected)
+
     def _execute_provider(name: str):
         _add_log(job, f"[{name}] Starting query worker...")
         t0 = time.time()
         try:
-            providers_dict = getattr(sys.modules.get('app'), 'PROVIDERS', PROVIDERS)
-            values, err, cnt = providers_dict[name](job['domain'])
+            app_mod = sys.modules.get('app')
+            providers_dict = getattr(app_mod, 'PROVIDERS', PROVIDERS)
+            extra_dict = getattr(app_mod, 'EXTRA_PROVIDERS', EXTRA_PROVIDERS)
+            provider_fn = providers_dict[name] if name in providers_dict else extra_dict[name]
+            if name in ('subfinder', 'subfinder_all') and sf_excludes:
+                _add_log(job, f"[{name}] Deduplicating shared sources via -es {','.join(sf_excludes)}")
+                with subfinder_exclude_scope(sf_excludes):
+                    values, err, cnt = provider_fn(job['domain'])
+            else:
+                values, err, cnt = provider_fn(job['domain'])
             dur = round(time.time() - t0, 2)
             if err:
                 _add_log(job, f"[{name}] Finished ({dur}s) with notice: {err} | Found {cnt}")
@@ -247,9 +309,9 @@ def _run_scan(job_id: str, selected: List[str]) -> None:
     if active_dns and wc_info.get('is_wildcard'):
         _add_log(job, f"[ACTIVE-DNS] Wildcard DNS active on *.{main_target}. Applying intelligent baseline filtering...")
 
-    pool_workers = min(20, max(1, len(selected) + (1 if run_active else 0)))
+    pool_workers = min(20, max(1, len(effective_selected) + (1 if run_active else 0)))
     with ThreadPoolExecutor(max_workers=pool_workers) as pool:
-        futures = {pool.submit(_execute_provider, name): name for name in selected}
+        futures = {pool.submit(_execute_provider, name): name for name in effective_selected}
         if run_active:
             _add_log(job, f"[ACTIVE-DNS] 🚀 Starting Active DNS brute-force ({job.get('active_wordlist', '5000')} wordlist) against *.{main_target}...")
             futures[pool.submit(
@@ -319,6 +381,9 @@ def _run_scan(job_id: str, selected: List[str]) -> None:
                     wc_ip = wc_info.get('wildcard_ips', [''])[0] if wc_info.get('wildcard_ips') else ''
                     wc_ip_str = f" (Points to catchall baseline {wc_ip})" if wc_ip else ""
                     _add_log(job, f"[DNS-CHECK] ⚠️ {host} -> [DEAD / WILDCARD CATCH-ALL]{wc_ip_str}")
+                elif res_info.get('cname'):
+                    dead_count += 1
+                    _add_log(job, f"[DNS-CHECK] ⚠️ {host} -> [DEAD / DANGLING CNAME] -> {res_info['cname']}")
                 else:
                     dead_count += 1
                     _add_log(job, f"[DNS-CHECK] 🔴 {host} -> [DEAD] (NXDOMAIN across resolvers)")
@@ -343,16 +408,18 @@ def _run_scan(job_id: str, selected: List[str]) -> None:
     with JOBS_LOCK:
         job['results'] = list(results)
 
-    # 4. Advanced Discovery & Intelligence Post-Processing
+    # 4. Advanced Discovery & Intelligence Post-Processing (Stealth-Prioritized)
     if job['dns_validation'] and results and not job.get('cancelled'):
-        # A. TLS SAN Certificate Scraping across resolved non-catchall IPs
-        all_resolved_ips = list(set(
-            ip for r in results if not r.get('is_wildcard_catchall') for ip in r.get('dns_ips', []) if ip
-        ))
-        if all_resolved_ips and not job.get('cancelled'):
-            _add_log(job, f"[*] Probing TLS SAN certificates across {len(all_resolved_ips[:50])} live IP(s) on ports 443 & 8443...")
+        ip_buckets = _prioritize_ips_for_recon(results)
+        tls_targets = ip_buckets['tls_targets']
+        candidate_origin_ips = ip_buckets['origin_ips']
+        all_resolved_ips = ip_buckets['all_prioritized']
+
+        # A. TLS SAN Certificate Scraping (stealth concurrency on prioritized non-CDN/direct IPs first)
+        if tls_targets and not job.get('cancelled'):
+            _add_log(job, f"[*] Probing TLS SAN certificates stealthily across {len(tls_targets[:50])} prioritized IP(s) on ports 443 & 8443...")
             try:
-                tls_subs = scrape_tls_sans(all_resolved_ips[:50], main_target, ports=[443, 8443], max_workers=15, timeout=2.5)
+                tls_subs = scrape_tls_sans(tls_targets[:50], main_target, ports=[443, 8443], max_workers=6, timeout=2.5)
                 new_tls = [s for s in tls_subs if s not in found_by and s != main_target]
                 if new_tls:
                     _add_log(job, f"[TLS-SAN] Discovered {len(new_tls)} hidden host(s) on direct SSL certificates: {', '.join(new_tls[:5])}")
@@ -360,15 +427,11 @@ def _run_scan(job_id: str, selected: List[str]) -> None:
             except Exception as e:
                 _add_log(job, f"[!] TLS probe notice: {e}")
 
-        # B. Confirmed True Origin IP (WAF Bypass) Active Verification
-        candidate_origin_ips = list(set(
-            r.get('primary_ip') for r in results
-            if r.get('is_origin') and r.get('primary_ip') and not r.get('is_wildcard_catchall')
-        ))
+        # B. Confirmed True Origin IP (WAF Bypass) Active Verification (low-concurrency browser profile)
         if candidate_origin_ips and not job.get('cancelled'):
-            _add_log(job, f"[*] Actively verifying True Origin IPs against WAF bypass for {len(candidate_origin_ips[:10])} candidate(s)...")
+            _add_log(job, f"[*] Stealth-verifying True Origin IPs against WAF bypass for {len(candidate_origin_ips[:20])} candidate(s)...")
             try:
-                ver_map = verify_origin_candidates(candidate_origin_ips[:10], main_target, max_workers=8, timeout=3.0)
+                ver_map = verify_origin_candidates(candidate_origin_ips[:20], main_target, max_workers=4, timeout=3.0)
                 for r in results:
                     pip = r.get('primary_ip')
                     if pip in ver_map and ver_map[pip].get('is_confirmed_origin'):
@@ -378,11 +441,11 @@ def _run_scan(job_id: str, selected: List[str]) -> None:
             except Exception as e:
                 _add_log(job, f"[!] Origin verification notice: {e}")
 
-        # C. Reverse DNS (PTR) Subnet Sweep
+        # C. Reverse DNS (PTR) Subnet Sweep (100% passive to target - queries 1.1.1.1 only)
         if candidate_origin_ips and not job.get('cancelled'):
-            _add_log(job, "[*] Running reverse DNS (PTR) sweep on origin subnets...")
+            _add_log(job, f"[*] Running reverse DNS (PTR) sweep via 1.1.1.1 across {len(candidate_origin_ips[:20])} origin subnet(s)...")
             try:
-                ptr_res = sweep_ips_for_ptrs(candidate_origin_ips[:5], main_target, sweep_surrounding=True, window=3, max_workers=15)
+                ptr_res = sweep_ips_for_ptrs(candidate_origin_ips[:20], main_target, sweep_surrounding=True, window=3, max_workers=15)
                 ptr_subs = ptr_res.get('discovered_subdomains', [])
                 new_ptrs = [s for s in ptr_subs if s not in found_by and s != main_target]
                 if new_ptrs:
@@ -391,12 +454,12 @@ def _run_scan(job_id: str, selected: List[str]) -> None:
             except Exception as e:
                 _add_log(job, f"[!] PTR sweep notice: {e}")
 
-        # D. Shodan InternetDB Harvest (100% Free, Zero Key Required)
+        # D. Shodan InternetDB Harvest (100% Free, Zero Key, Zero Target Packets)
         if all_resolved_ips and not job.get('cancelled'):
-            _add_log(job, f"[*] Querying Shodan InternetDB across {len(all_resolved_ips[:40])} live IP(s) for free intelligence...")
+            _add_log(job, f"[*] Querying Shodan InternetDB (passive) across {len(all_resolved_ips[:150])} prioritized IP(s)...")
             try:
                 shodan_fn = getattr(sys.modules.get('app'), 'harvest_shodan_internetdb', harvest_shodan_internetdb)
-                shodan_res = shodan_fn(all_resolved_ips[:40], main_target, max_workers=15, timeout=3.5)
+                shodan_res = shodan_fn(all_resolved_ips[:150], main_target, max_workers=15, timeout=3.5)
                 shodan_subs = shodan_res.get('subdomains', [])
                 new_shodan = [s for s in shodan_subs if s not in found_by and s != main_target]
                 if new_shodan:
@@ -405,7 +468,7 @@ def _run_scan(job_id: str, selected: List[str]) -> None:
             except Exception as e:
                 _add_log(job, f"[!] Shodan InternetDB notice: {e}")
 
-        # E. Multi-Level & Multi-Tenant Nested Subdomain Discovery
+        # E. Multi-Level & Multi-Tenant Nested Subdomain Discovery (DNS/DoH only)
         if not job.get('cancelled'):
             current_hosts = list(found_by.keys())
             _add_log(job, "[*] Mining multi-level tenant sub-zones for nested asset discovery...")
@@ -413,7 +476,7 @@ def _run_scan(job_id: str, selected: List[str]) -> None:
                 nested_subs = discover_nested_subdomains(
                     main_target,
                     current_hosts,
-                    max_candidates=300,
+                    max_candidates=400,
                     max_workers=60,
                     dns_resolver=selected_res,
                     log_cb=lambda m: _add_log(job, m),
@@ -429,6 +492,10 @@ def _run_scan(job_id: str, selected: List[str]) -> None:
     with JOBS_LOCK:
         if job['cancelled']:
             return
+    _add_log(job, f"[SUCCESS] Scan completed! Found {len(results)} total unique subdomains.")
+    with JOBS_LOCK:
+        if job['cancelled']:
+            return
         job.update(status='completed', progress='Completed', sources=counts, errors=errors, results=results)
         CACHE[job['cache_key']] = (
             time.time(),
@@ -440,4 +507,3 @@ def _run_scan(job_id: str, selected: List[str]) -> None:
             copy.deepcopy(job.get('axfr_audit'))
         )
         save_scan_history(job['id'], job['domain'], results, counts, main_domain=main_item)
-    _add_log(job, f"[SUCCESS] Scan completed! Found {len(results)} total unique subdomains.")

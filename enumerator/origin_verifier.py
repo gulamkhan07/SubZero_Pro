@@ -17,6 +17,8 @@ try:
 except ImportError:
     HAS_REQUESTS = False
 
+from enumerator.request_utils import random_user_agent
+
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 TITLE_REGEX = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
@@ -82,7 +84,7 @@ def get_target_baseline(target_domain: str, timeout: float = 4.0) -> Dict[str, A
     if not HAS_REQUESTS:
         return baseline
 
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) SubZero-OriginVerifier/2.2"}
+    headers = {"User-Agent": random_user_agent()}
     for proto in ["https", "http"]:
         url = f"{proto}://{target_domain}"
         try:
@@ -130,7 +132,7 @@ def verify_single_origin_ip(
     base_title = (baseline.get("title") if baseline else "").strip()
     headers = {
         "Host": clean_domain,
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) SubZero-OriginVerifier/2.2",
+        "User-Agent": random_user_agent(),
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
     }
 

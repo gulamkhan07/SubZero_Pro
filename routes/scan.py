@@ -26,6 +26,7 @@ from enumerator.normalizer import valid_domain
 from enumerator.providers import (
     DEFAULT_PROVIDER_ORDER,
     DEFAULT_PASSIVE_PROVIDERS,
+    EXTRA_PROVIDER_ORDER,
     TOOL_ALIASES,
 )
 
@@ -60,7 +61,9 @@ def scan():
     if not valid_domain(domain):
         return jsonify(error='Enter a valid root domain, e.g. example.com'), 400
 
-    provider_order = getattr(sys.modules.get('app'), 'DEFAULT_PROVIDER_ORDER', DEFAULT_PROVIDER_ORDER)
+    provider_order = tuple(getattr(sys.modules.get('app'), 'DEFAULT_PROVIDER_ORDER', DEFAULT_PROVIDER_ORDER)) + tuple(
+        getattr(sys.modules.get('app'), 'EXTRA_PROVIDER_ORDER', EXTRA_PROVIDER_ORDER)
+    )
     passive_providers = getattr(sys.modules.get('app'), 'DEFAULT_PASSIVE_PROVIDERS', DEFAULT_PASSIVE_PROVIDERS)
     tool_aliases = getattr(sys.modules.get('app'), 'TOOL_ALIASES', TOOL_ALIASES)
 
