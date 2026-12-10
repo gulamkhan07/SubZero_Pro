@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/style.css?v=2026_wildcard_engines_v4">
+  <link rel="stylesheet" href="/static/style.css?v=2026_wildcard_engines_v5">
 </head>
 <body>
 
@@ -1961,6 +1961,21 @@
           dnsBadge.className = (m.dns === 'resolved') ? 'badge badge-dns-live' : 'badge badge-dns-dead';
           dnsBadge.textContent = (m.dns === 'resolved') ? 'Live (Resolved)' : 'Dead / Unresolved';
           mainMetaEl.appendChild(dnsBadge);
+          if (m.cname) {
+            const cnameBadge = document.createElement('span');
+            cnameBadge.className = 'badge badge-cname';
+            cnameBadge.textContent = `CNAME: ${m.cname}`;
+            cnameBadge.title = `Canonical Name: ${m.cname}`;
+            mainMetaEl.appendChild(cnameBadge);
+          }
+          if (m.is_cdn || (m.waf_provider && m.waf_provider !== 'None' && m.waf_provider !== 'Unknown' && m.waf_provider !== 'Direct Server')) {
+            const btype = (m.ip_intel && m.ip_intel.badge_type) ? m.ip_intel.badge_type : 'akamai';
+            const wafBadge = document.createElement('span');
+            wafBadge.className = `badge badge-waf badge-waf-${btype}`;
+            wafBadge.textContent = m.waf_provider;
+            wafBadge.title = `Protected by: ${m.waf_provider}`;
+            mainMetaEl.appendChild(wafBadge);
+          }
         } else {
           const targetBadge = document.createElement('span');
           targetBadge.className = 'badge badge-dns-live';
@@ -2064,40 +2079,54 @@
           // 1. Live status badge
           const liveBadge = document.createElement('span');
           liveBadge.className = 'badge badge-dns-live';
-          liveBadge.textContent = '🟢 Live';
+          const primaryIp = row.primary_ip || (row.dns_ips && row.dns_ips[0]);
+          liveBadge.textContent = (!primaryIp && row.cname) ? '🟢 Live (CNAME)' : '🟢 Live';
           liveBadge.title = row.dns_summary || `Live: Resolved via ${row.dns_resolver || 'Public DNS'}`;
           metaSpan.appendChild(liveBadge);
 
-          // 2. Resolved IP badge (if available)
-          const primaryIp = row.primary_ip || (row.dns_ips && row.dns_ips[0]);
+          // 2. Resolved IP badge, or explicit CNAME + No-A explanation when IP is absent
           if (primaryIp) {
             const ipBadge = document.createElement('span');
             ipBadge.className = 'badge badge-ip';
             ipBadge.textContent = primaryIp;
             ipBadge.title = `Resolved IP: ${primaryIp}`;
             metaSpan.appendChild(ipBadge);
-
-            // 2.5 Direct Origin vs WAF Provider Badge
-            if (row.is_origin || row.badge_type === 'origin') {
-              const originBadge = document.createElement('span');
-              originBadge.className = 'badge badge-origin-pill';
-              const prov = (row.waf_provider && row.waf_provider !== 'Direct Server' && row.waf_provider !== 'Unknown') ? ` (${row.waf_provider})` : '';
-              originBadge.textContent = `🔥 Direct Origin${prov}`;
-              originBadge.title = 'Direct Origin Server Candidate';
-              metaSpan.appendChild(originBadge);
-            } else if (row.is_cdn || (row.waf_provider && row.waf_provider !== 'Direct Server' && row.waf_provider !== 'Unknown' && row.waf_provider !== 'None')) {
-              const wafBadge = document.createElement('span');
-              wafBadge.className = 'badge badge-waf-pill';
-              wafBadge.textContent = `🛡️ ${row.waf_provider}`;
-              wafBadge.title = `Cloud WAF / CDN Protection: ${row.waf_provider}`;
-              metaSpan.appendChild(wafBadge);
-            } else {
-              const serverBadge = document.createElement('span');
-              serverBadge.className = 'badge badge-server-pill';
-              serverBadge.textContent = 'Direct Server';
-              serverBadge.title = 'Standard Server / Unclassified Host';
-              metaSpan.appendChild(serverBadge);
+          } else {
+            if (row.cname) {
+              const cnameBadge = document.createElement('span');
+              cnameBadge.className = 'badge badge-cname';
+              cnameBadge.textContent = `CNAME: ${row.cname}`;
+              cnameBadge.title = `CNAME Target (No A/AAAA IP returned): ${row.cname}`;
+              metaSpan.appendChild(cnameBadge);
             }
+            const noIpBadge = document.createElement('span');
+            noIpBadge.className = 'badge badge-ip';
+            noIpBadge.textContent = 'No A/AAAA IP';
+            noIpBadge.title = row.dns_summary || 'Subdomain resolved (e.g., CNAME record exists) without an IPv4/IPv6 address';
+            metaSpan.appendChild(noIpBadge);
+          }
+
+          // 2.5 Direct Origin vs WAF Provider Badge (shown for both IP-based and CNAME-based WAFs)
+          const hasWafOrCdn = row.is_cdn || (row.waf_provider && row.waf_provider !== 'Direct Server' && row.waf_provider !== 'Unknown' && row.waf_provider !== 'None');
+          if (row.is_origin || row.badge_type === 'origin') {
+            const originBadge = document.createElement('span');
+            originBadge.className = 'badge badge-origin-pill';
+            const prov = (row.waf_provider && row.waf_provider !== 'Direct Server' && row.waf_provider !== 'Unknown') ? ` (${row.waf_provider})` : '';
+            originBadge.textContent = `🔥 Direct Origin${prov}`;
+            originBadge.title = 'Direct Origin Server Candidate';
+            metaSpan.appendChild(originBadge);
+          } else if (hasWafOrCdn) {
+            const wafBadge = document.createElement('span');
+            wafBadge.className = 'badge badge-waf-pill';
+            wafBadge.textContent = `🛡️ ${row.waf_provider}`;
+            wafBadge.title = `Cloud WAF / CDN Protection: ${row.waf_provider}`;
+            metaSpan.appendChild(wafBadge);
+          } else if (primaryIp) {
+            const serverBadge = document.createElement('span');
+            serverBadge.className = 'badge badge-server-pill';
+            serverBadge.textContent = 'Direct Server';
+            serverBadge.title = 'Standard Server / Unclassified Host';
+            metaSpan.appendChild(serverBadge);
           }
         } else {
           // Dead domain status badge
@@ -2111,6 +2140,14 @@
             deadBadge.title = row.dns_summary || 'Dead: Confirmed unresolved across configured resolvers';
           }
           metaSpan.appendChild(deadBadge);
+
+          if (row.cname) {
+            const danglingBadge = document.createElement('span');
+            danglingBadge.className = 'badge badge-cname';
+            danglingBadge.textContent = `⚠️ CNAME: ${row.cname}`;
+            danglingBadge.title = `Potential Dangling CNAME Target: ${row.cname}`;
+            metaSpan.appendChild(danglingBadge);
+          }
         }
 
         // 3. Chevron toggle arrow

@@ -521,6 +521,7 @@ CNAME_WAF_SIGNATURES: List[Tuple[str, str, str]] = [
     ("Imperva WAF", "imperva", "imperva.com"),
 
     # 8. Fortinet FortiWeb
+    ("Fortinet FortiWeb", "fortinet", "fortiwebcloud.net"),
     ("Fortinet FortiWeb", "fortinet", "fortiweb-cloud.com"),
     ("Fortinet FortiWeb", "fortinet", "fortiweb.com"),
     ("Fortinet FortiWeb", "fortinet", "fortiguard.net"),

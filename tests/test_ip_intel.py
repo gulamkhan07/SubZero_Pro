@@ -390,6 +390,10 @@ class TestIPIntel(unittest.TestCase):
         self.assertEqual(classify_cname("cdn.stackpathdns.com")["waf_provider"], "StackPath WAF")
         self.assertEqual(classify_cname("wpc.edgecastcdn.net")["waf_provider"], "Edgio WAF")
         self.assertEqual(classify_cname("protect.ddos-guard.net")["waf_provider"], "DDoS-Guard")
+        self.assertEqual(classify_cname("edotportal-dev.dtdc.p7055913317.fortiwebcloud.net")["waf_provider"], "Fortinet FortiWeb")
+        empty_ip_intel = classify_ips([], cname="edotportal-dev.dtdc.p7055913317.fortiwebcloud.net")
+        self.assertEqual(empty_ip_intel["waf_provider"], "Fortinet FortiWeb")
+        self.assertTrue(empty_ip_intel["is_cdn"])
 
 
 if __name__ == "__main__":

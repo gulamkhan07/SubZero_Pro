@@ -1767,6 +1767,13 @@ button:hover .btn-arrow {
   flex-shrink: 0;
 }
 
+.meta-tags .badge-cname {
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* Specific Badges in Monochrome */
 .badge-ip {
   font-family: var(--font-mono);
