@@ -125,6 +125,21 @@ subzero.bat -d example.com -a -r --cname --probe --ip-intel -o subdomains.txt -o
 
 ---
 
+### 11. 🛡️ Direct IP WAF & Origin Bypass Check (`--ip`)
+Bina domain scan ke seedha IPv4/IPv6 check karein (by default Active HTTP/TLS + Passive Intel; `--passive` se 0-packet stealth mode):
+```bash
+# Active WAF + RDAP + TLS + Origin Bypass check:
+subzero.bat --ip 104.21.5.12,18.209.113.130 --waf-trigger --verify-origin --host-header example.com -oJ ip_waf.json
+
+# 100% Passive Stealth IP check (0 packets to target IP):
+subzero.bat --ip 104.21.5.12 --passive -silent
+
+# Passive Domain NS / MX / SPF origin leak check:
+subzero.bat -d example.com --dns-waf
+```
+
+---
+
 ## 💻 Platform Launchers (Windows, Linux, macOS)
 
 Aap jis bhi terminal ya OS par hain, SubZero har jagah easily chalta hai:
@@ -147,6 +162,7 @@ Aap jis bhi terminal ya OS par hain, SubZero har jagah easily chalta hai:
 | :--- | :--- | :--- | :--- |
 | `-d` | `--domain` | Ek target root domain scan karein | `-d target.com` |
 | `-dL` | `-l`, `--list` | Targets ki file scan karein (ek line me ek domain) | `-dL targets.txt` |
+| `--ip` | *(none)* | Seedhe IPv4/IPv6 addresses ka WAF / Origin scan karein | `--ip 104.21.5.12,18.209.113.130` |
 | `-i` | `--interactive`, `--wizard` | Interactive step-by-step menu wizard open karein | `-i` |
 
 ---
@@ -208,8 +224,12 @@ Agar aap kisi ek tool ko band karna chahte hain:
 | `--cname` | Dangling CNAME audit (Subdomain Takeover) | 74+ cloud/SaaS fingerprints + NXDOMAIN detection |
 | `--probe` | HTTP/HTTPS prober & WAF detector | HTTP status, title, banners, cookies, challenge pages & WAF layers |
 | `--probe-rate` | HTTP probe rate cap | Thread-safe QPS limiter with micro-jitter (default `15`) |
-| `--ip-intel` | IP, ASN & GeoIP classification | Direct Origin vs 53 WAF/CDN providers + Team Cymru ASN/Country |
-| `--tls-san` | TLS SAN certificate scraper | Ports 443/8443 SSL certificates se naye hostnames |
+| `--ip-intel` | IP, ASN, RDAP & GeoIP classification | Direct Origin vs 84 Cloud/WAF/CDN providers + Team Cymru ASN, Live RDAP & Country |
+| `--passive` | Passive IP-only WAF scan | `--ip` mode ko 100% passive 0-packet stealth par rakhein |
+| `--host-header` | Custom `Host` header | Active `--ip` probing aur Origin Verify ke liye virtual `Host` header |
+| `--waf-trigger` | Differential WAF trigger | 1 benign canary probe se hidden/inline WAFs detect karein |
+| `--dns-waf` | Passive NS/MX/SPF audit | Apex DNS NS/MX/SPF se WAF proxy aur origin leak hints nikalein |
+| `--tls-san` | TLS SAN certificate scraper | Ports 443/8443 SSL certificates se Issuer/Subject/SANs nikalein |
 | `--wildcard` | Wildcard catch-all detection | Random probes se false-positive wildcard IPs filter |
 | `--verify-origin` | Origin WAF-bypass check | Candidate Origin IPs par `Host` header direct probe |
 | `--ptr-sweep` | Reverse-DNS `/24` sweep | Candidate Origin IPs ke neighbor subnet PTR lookups |

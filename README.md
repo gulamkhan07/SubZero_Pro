@@ -9,10 +9,18 @@
   <img src="https://img.shields.io/badge/Contributor_Covenant-v2.1-orange?style=for-the-badge" alt="Code of Conduct" />
 </p>
 
-> **Enterprise-Grade OSINT Reconnaissance, 10-Resolver DNS Integrity, WAF/Origin IP Intelligence & Cloud Asset Auditor.**  
+> **All-in-One OSINT Subdomain Discovery, 10-Resolver DNS Integrity, Direct IP WAF/Origin Bypass Detector & Attack Surface Auditor.**  
 > **Open Source Community Platform**  
 > **Version: 2.2.0 (High-Performance & Low-Spec PC Calibrated)**  
 > 📖 **[CLI Commands Reference & Cheat Sheet](COMMANDS.md)**
+
+---
+
+## 📌 About This Project
+
+**SubZero** is an open-source attack-surface reconnaissance, DNS integrity verification, and multi-signal WAF/Origin IP intelligence platform built for security engineers, penetration testers, and bug bounty researchers.
+
+Instead of relying on single-signal heuristics that misclassify unknown IPs or miss hidden reverse proxies, SubZero combines **passive OSINT aggregation** (Subfinder, crt.sh, SSLMate, RapidDNS, HackerTarget, OTX, URLScan, Anubis, ThreatMiner, Subdomain Center + optional `subfinder_all` / `Amass`), **10-resolver anycast DNS verification**, and an **evidence-correlated WAF vs. Direct Origin detection engine** across **84 Cloud, CDN, WAF, and Regional Infrastructure providers** (`228M+` unique IPv4 addresses indexed across `37,000+` dynamic CIDR ranges) — available via **Web Dashboard (`Flask`)**, **REST API**, and **Pipeable Terminal CLI**.
 
 ---
 
@@ -63,18 +71,22 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    Target["Live Target Host & Resolved IP"] --> RedirectGuard{"Third-Party Redirect?"}
+    EntryInput["Domain Host + Resolved IP  OR  Direct IP Input (--ip / /api/intel/ip)"] --> RedirectGuard{"Third-Party Redirect?"}
     RedirectGuard -- "Yes" --> InitialHop["Inspect Initial Hop Headers Only"]
-    RedirectGuard -- "No" --> HttpInspect["Read 32KB Stream + Headers + Set-Cookie + Status"]
+    RedirectGuard -- "No" --> HttpInspect["Read 32KB Stream + Headers + Set-Cookie + NEL/Report-To + Status"]
 
-    InitialHop --> HttpWAF["detect_waf_from_http (30+ WAF/CDNs, 200 Challenges, Stacked Layers)"]
+    InitialHop --> HttpWAF["detect_waf_from_http (40+ WAF/CDN Engines, Error 1003, Stacked Layers)"]
     HttpInspect --> HttpWAF
+    HttpWAF --> TriggerCheck{"--waf-trigger Enabled & No WAF Yet?"}
+    TriggerCheck -- "Yes" --> DiffProbe["1 Benign Differential Canary Query (Silent / Inline WAFs)"]
+    TriggerCheck -- "No" --> TLSInspect["X.509 DER TLS Cert Inspector (Issuer, Subject, SANs)"]
+    DiffProbe --> TLSInspect
 
-    Target --> CnameSig["Strict CNAME Suffix Match"]
-    Target --> BucketDB["O(1) Bucketed CIDR Index (CDN_WAF_RANGES vs CLOUD_ORIGIN_RANGES)"]
-    Target --> Cymru["Zero-Key Team Cymru DNS TXT (ASN, AS Org & ISO Country Flag)"]
+    EntryInput --> CnameSig["Strict CNAME Suffix Match"]
+    EntryInput --> BucketDB["O(1) Bucketed CIDR Index (84 Cloud/WAF/CDN/VPS Providers)"]
+    EntryInput --> Cymru["Zero-Key Team Cymru DNS ASN + Live RDAP + Reverse PTR + Shodan"]
 
-    HttpWAF --> Correlate["CorrelationEngine Hierarchy: HTTP > CNAME > CIDR > ASN"]
+    TLSInspect --> Correlate["CorrelationEngine Hierarchy: HTTP > CNAME > CIDR > ASN > RDAP"]
     CnameSig --> Correlate
     BucketDB --> Correlate
     Cymru --> Correlate
@@ -85,7 +97,7 @@ flowchart TD
     FlagConflict --> ClassifyOut
 
     ClassifyOut -- "Edge WAF / CDN" --> WAFResult["Confirm WAF (waf_provider, waf_confirmed, waf_layers, waf_confidence)"]
-    ClassifyOut -- "Hosting / Compute" --> OriginResult["Mark Direct Origin Candidate (Triggers Origin Verify & PTR Sweep)"]
+    ClassifyOut -- "Hosting / Compute" --> OriginResult["Mark Direct Origin Candidate (Origin Bypass Verify + PTR Sweep)"]
     ClassifyOut -- "Unlisted IP" --> UnknownResult["Unknown / Unclassified (Never Falsely Assumed Origin)"]
 ```
 
@@ -158,13 +170,21 @@ flowchart TD
 - Audits authoritative nameservers for insecure open zone transfers prior to enumeration.
 - Leaks complete zone record databases instantly if misconfigured.
 
-### 8. 🌐 Live HTTP Prober, WAF Detector & IP Intelligence
+### 8. 🌐 Live HTTP Prober, Multi-Signal WAF Detector & IP Intelligence
 - Decoupled on-demand HTTP/HTTPS status inspector capturing page `<title>`, server banners, redirect chains, and latency.
-- **Multi-Layer WAF/CDN Detection (30+ Platforms)**: Inspects HTTP headers, `Set-Cookie` tokens, and `200`/`403`/`503` challenge pages alongside **53 cataloged cloud/WAF providers**.
-- **Team Cymru ASN & Global GeoIP**: Zero-key DNS TXT lookup enriches unrecognized IPs with ASN, AS organization, and ISO country flags; startup daemon refreshes upstream feeds automatically.
+- **Multi-Layer WAF/CDN Detection (40+ Signatures, 84 Registered Providers)**: Inspects HTTP headers, `Set-Cookie` tokens, `NEL` / `Report-To` / `Server-Timing` leaks, `200`/`403`/`503`/Cloudflare `Error 1003` challenge pages, and **X.509 DER TLS Cert Issuer/Subject/SANs**.
+- **Includes Modern & Regional Stacks**: Cloudflare, AWS WAF, Azure Front Door/WAF, Google Cloud Armor, Akamai, Imperva, F5 / NGINX App Protect, Fastly Next-Gen WAF (Signal Sciences), QUIC.cloud, CDN77, CacheFly, KeyCDN, Gcore, Tencent EdgeOne, Bunny Shield, Qrator, StormWall, SafeLine, Coraza, NAXSI, NSFOCUS, Sangfor, AppTrana, Check Point, Palo Alto Prisma, Wallarm, UAE Sovereign Clouds, and **India Enterprise/Cloud Hosts** (**Yotta**, **CtrlS/Cloud4C**, **E2E Networks**, **ESDS**, **Sify**, **NIC MeghRaj**) plus **Global VPS/Cloud** (**IBM/SoftLayer**, **IONOS**, **Leaseweb**, **Hostinger**, **UpCloud**, **Fly.io**, **Rackspace**).
+- **Differential WAF Trigger (`--waf-trigger`)**: Opt-in canary differential query to uncover silent or header-stripped inline WAFs.
+- **Team Cymru ASN, Live RDAP & Global GeoIP**: Zero-key DNS TXT + bootstrap RDAP (`rdap.org`) enriches IPs with ASN, registrant organization, and ISO country flags; startup daemon refreshes dynamic & BGP feeds automatically (`37,000+` CIDRs / `228M+` unique IPv4 IPs).
 - **Streaming RAM Cap (32KB)** accumulates streamed response previews safely while keeping memory footprint minimal.
 
-### 9. 🕸️ Interactive 3D Attack Surface Graph
+### 9. 🎯 Direct IP WAF & Origin Bypass Detector (UI + API + CLI)
+- Dedicated **IP WAF Detector** tab (`POST /api/intel/ip` / `--ip`) for analyzing single or batch IPv4/IPv6 addresses directly (or auto-routed when pasting an IP into Single Recon).
+- Runs **Active HTTP/HTTPS/TLS + Passive Correlation** by default, or **100% Passive Stealth** (0 packets to target IP) when unchecked in UI / `--passive` in CLI.
+- Integrates **1-Click True Origin Verification** (`--verify-origin` + `--host-header`) to compare direct IP VHost responses against public website baselines and confirm genuine WAF bypasses.
+- Includes **Passive Domain `NS`/`MX`/`SPF` Auditor** (`POST /api/intel/domain-waf` / `--dns-waf`) to identify DNS-proxy WAFs from nameservers and highlight non-WAF origin IP candidates leaked in SPF/MX records.
+
+### 10. 🕸️ Interactive 3D Attack Surface Graph
 - Force-directed topological graph clustering subdomains into functional security categories: `api`, `dev`, `auth`, `web`, and `infra`.
 
 ---
@@ -177,7 +197,7 @@ subzero/
 │   ├── scan.py               # Main dashboard, scan initiation, polling & cancel
 │   ├── batch.py              # Multi-domain batch queue with SSE streaming
 │   ├── advanced.py           # Permutations, nested subzones & Shodan InternetDB
-│   ├── audit.py              # HTTP live prober, CNAME takeover & AXFR auditor
+│   ├── audit.py              # HTTP live prober, CNAME, AXFR & IP WAF/DNS intel
 │   ├── history.py            # Historical timeline & attack surface diffs
 │   ├── download.py           # Clean project ZIP bundle generator
 │   ├── export.py             # CSV, JSON, TXT, and Executive HTML exports
@@ -192,9 +212,9 @@ subzero/
 │   │   ├── updater.py        # Upstream JSON, ServiceTags & RIPEstat BGP synchronizer
 │   │   ├── database.py       # O(1) prefix-bucketed CIDR index with disk hot-reload
 │   │   ├── correlation.py    # Multi-signal HTTP/CNAME/CIDR/ASN correlation engine
-│   │   ├── asn_rdap.py       # Zero-key Team Cymru DNS ASN & ISO country enrichment
+│   │   ├── asn_rdap.py       # Zero-key Team Cymru DNS ASN, Country & Live RDAP enrich
 │   │   ├── validation.py     # Catastrophic drop prevention & baseline migration guard
-│   │   ├── registry.py       # Catalog of 53 cloud/WAF providers & signatures
+│   │   ├── registry.py       # Catalog of 84 cloud, WAF, CDN & sovereign providers
 │   │   ├── models.py         # Provider, provenance, evidence & classification models
 │   │   ├── config.py         # Environment-based runtime intelligence configuration
 │   │   └── data/             # Built-in Last-Known-Good baseline dataset
@@ -215,7 +235,7 @@ subzero/
 │   ├── request_utils.py      # Connection diagnostics, session pooling & retries
 │   ├── shodan_exporter.py    # Shodan 1:1 schema & apex DNS infrastructure
 │   ├── shodan_free.py        # 100% Free Shodan InternetDB harvester
-│   ├── tls_scraper.py        # Direct TLS SAN certificate scraper (ports 443/8443)
+│   ├── tls_scraper.py        # TLS X.509 Issuer/Subject/SAN cert inspector (443/8443)
 │   └── wildcard_detector.py  # Wildcard catch-all baseline detector
 ├── intelligence/             # Compatibility package shim for enumerator.intelligence
 ├── static/                   # Web platform front-end assets
@@ -227,7 +247,7 @@ subzero/
 │   ├── subdomains_5000.txt   # Top 5,000 SecLists prefixes (recommended)
 │   ├── subdomains_10000.txt  # Extended 10,000 SecLists prefixes
 │   └── subdomains_20000.txt  # Deep 20,000 brute-force dictionary
-├── tests/                    # 174 automated unit tests across 15 test modules (+ conftest.py)
+├── tests/                    # 206 automated unit tests across 17 test modules (+ conftest.py)
 ├── .github/                  # GitHub Actions CI matrix & issue/PR templates
 ├── .agents/                  # Agent operational skill runbook
 ├── app.py                    # Flask Web application & Blueprint coordinator
@@ -267,7 +287,7 @@ run.bat
 
 ### Option 2: On Linux / macOS
 ```bash
-chmod +x run.sh bootstrap.sh
+chmod +x run.sh subzero
 ./run.sh
 ```
 
@@ -329,7 +349,11 @@ subzero -dL domains.txt -all --cname --ip-intel -oCSV attack_surface.csv
 # 4. Pipeline stdin input (pipe targets directly):
 cat roots.txt | subzero -silent | httpx -silent | nuclei -t cves/
 
-# 5. Pre-flight connectivity & intelligence refresh:
+# 5. Direct IP WAF / Origin Bypass Inspection (active by default, --passive for 0-packet stealth):
+subzero --ip 104.21.5.12,18.209.113.130 --waf-trigger --verify-origin --host-header example.com
+subzero --ip 104.21.5.12 --passive -silent
+
+# 6. Pre-flight connectivity & intelligence refresh:
 subzero --check-network
 subzero --intel-status
 subzero --update-intel
@@ -341,6 +365,7 @@ subzero --update-intel
 | :--- | :--- |
 | `-d, --domain <domain>` | Target root domain to enumerate (e.g. `example.com`) |
 | `-dL, -l, --list <file>` | Path to file containing target domains (one per line) |
+| `--ip <ips>` | Target IPv4/IPv6 address(es) for direct WAF / Origin detection (active by default) |
 | `-s, --sources <s1,s2>` | Comma-separated list of passive sources to query (defaults to all fast passive tools) |
 | `-x, --exclude <tools>` | Exclude/remove specific tools by name (e.g. `-x subfinder,urlscan`) |
 | `--no-<tool>` | Directly skip any individual tool (e.g. `--no-subfinder`, `--no-urlscan`, `--no-crtsh`) |
@@ -360,7 +385,11 @@ subzero --update-intel
 | `--cname` | Audit for dangling CNAME records (subdomain takeover) |
 | `--probe` | Probe HTTP/HTTPS status, title, banners, and multi-layer WAF signatures |
 | `--probe-rate <int>` | Max HTTP probe QPS with micro-jitter (default: `15`) |
-| `--ip-intel` | Classify IPs as Direct Origin vs WAF/CDN with ASN & GeoIP |
+| `--ip-intel` | Classify IPs as Direct Origin server vs WAF/CDN with ASN, RDAP & GeoIP |
+| `--passive` | Force `--ip` WAF detection into 100% passive stealth mode (0 packets to target IP) |
+| `--host-header <host>` | Virtual `Host` header for active `--ip` probing & Origin Bypass verification |
+| `--waf-trigger` | Send 1 benign differential canary query during active probes to expose inline WAFs |
+| `--dns-waf` | Passively audit root domain `NS`, `MX` & `SPF` records for WAF proxies and origin leaks |
 | `--tls-san` | Scrape TLS SAN certificates across resolved live IPs (ports 443/8443) |
 | `--wildcard` | Detect wildcard catch-all DNS and suppress false positives |
 | `--verify-origin` | Verify candidate Origin IPs via `Host` header WAF bypass probes |
@@ -396,7 +425,9 @@ subzero --update-intel
 | `GET` | `/api/batch/<batch_id>` | Poll batch queue status | `None` |
 | `GET` | `/api/batch/<batch_id>/subdomains` | Stream / retrieve aggregated batch subdomains | `?job=<id>` |
 | `POST` | `/api/batch/live-check` | Run DNS or HTTP live check on batch targets | `{"hosts": ["api.example.com"], "mode": "http"}` |
-| `POST` | `/api/probe` | Inspect HTTP status, headers, cookies & WAF layers | `{"hosts": ["api.example.com", "app.example.com"]}` |
+| `POST` | `/api/probe` | Inspect HTTP status, headers, cookies, TLS certs & WAF layers | `{"hosts": ["api.example.com"], "waf_trigger": true}` |
+| `POST` | `/api/intel/ip` | Direct IPv4/IPv6 WAF/CDN vs. Direct Origin detection (active default) | `{"ips": "104.21.5.12,18.209.113.130", "active_probe": true, "verify_origin": true, "host_header": "example.com"}` |
+| `POST` | `/api/intel/domain-waf` | Passive apex `NS`, `MX` & `SPF` WAF proxy and origin-leak analyzer | `{"domain": "example.com"}` |
 | `POST` | `/api/audit/cname` | Audit CNAME records for dangling takeovers | `{"hosts": ["s3.example.com"]}` |
 | `POST` | `/api/audit/axfr` | Audit authoritative NS for open AXFR zone transfer | `{"domain": "example.com"}` |
 | `POST` | `/api/graph/data` | Build interactive 3D topology graph JSON | `{"domain": "example.com", "results": [...]}` |
@@ -410,7 +441,7 @@ subzero --update-intel
 
 ## 🧪 Testing
 
-SubZero includes a comprehensive **174-test automated unit test suite** covering all engines, providers, resolvers, and blueprints:
+SubZero includes a comprehensive **206-test automated unit test suite** covering all engines, providers, resolvers, WAF/Origin intelligence, and blueprints:
 ```bash
 # Standard Python unittest (zero extra dependencies):
 python -m unittest discover -s tests -p "test_*.py"
@@ -418,7 +449,7 @@ python -m unittest discover -s tests -p "test_*.py"
 # Or with pytest:
 pytest tests/ -v
 ```
-All 174 tests validate provider error handling, multi-resolver logic, dynamic intelligence drop protection, and candidate generation rules.
+All 206 tests validate provider error handling, multi-resolver logic, dynamic intelligence drop protection, TLS/RDAP/DNS WAF correlation, direct IP detection, and candidate generation rules.
 
 ---
 
