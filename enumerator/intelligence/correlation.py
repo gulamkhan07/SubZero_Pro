@@ -40,6 +40,7 @@ class CorrelationEngine:
         http_waf_info: Optional[Dict[str, Any]] = None,
         asn_override: Optional[int] = None,
         live_asn: Optional[bool] = None,
+        live_rdap: Optional[bool] = None,
     ) -> SingleIPClassification:
         """
         Classifies an individual IP address with full evidence correlation.
@@ -77,12 +78,17 @@ class CorrelationEngine:
             evidence.details["cidr_provider"] = cidr_provider
             evidence.details["provenance"] = prov_data
 
-        # 2. ASN & Country Enrichment
-        asn_info = self.asn_service.lookup_ip_intel(clean_ip, allow_network=live_asn)
+        # 2. ASN, Country & RDAP Enrichment
+        asn_info = self.asn_service.lookup_ip_intel(
+            clean_ip, allow_network=live_asn, allow_rdap=live_rdap
+        )
         effective_asn = asn_override or asn_info.get("asn")
         asn_org = asn_info.get("asn_org", "")
+        rdap_org = asn_info.get("rdap_org", "")
         asn_country = asn_info.get("country_code", "")
         asn_providers = self.asn_service.get_providers_for_asn(effective_asn, asn_org=asn_org) if effective_asn else []
+        if not asn_providers and rdap_org:
+            asn_providers = list(asn_info.get("asn_providers") or self.asn_service.get_providers_for_asn(effective_asn, asn_org=rdap_org))
         if effective_asn:
             evidence.asn_match = bool(asn_providers)
             evidence.details["asn"] = effective_asn
@@ -91,6 +97,9 @@ class CorrelationEngine:
             if asn_country:
                 evidence.details["country_code"] = asn_country
             evidence.details["asn_providers"] = asn_providers
+        if rdap_org:
+            evidence.rdap_match = True
+            evidence.details["rdap_org"] = rdap_org
 
         # 3. CNAME Fingerprinting
         cname_match = self.classify_cname_strict(cname_str) if cname_str else None

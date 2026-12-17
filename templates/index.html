@@ -44,6 +44,10 @@
             <span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg></span>
             <span class="nav-title">CNAME Auditor</span>
           </button>
+          <button type="button" class="nav-tab" id="tab-btn-ipwaf" onclick="switchPlatformTab('ipwaf')">
+            <span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M8 20h8"/><path d="M12 18v2"/><path d="M9 11l2 2 4-4"/></svg></span>
+            <span class="nav-title">IP WAF Detector</span>
+          </button>
           <a href="/api/download/zip" class="nav-tab nav-tab-download" download="SubZero_Pro.zip" title="Download Complete Project ZIP (Portable & Ready-to-Run)" style="text-decoration: none; margin-left: auto;">
             <span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg></span>
             <span class="nav-title">Download ZIP</span>
@@ -1031,6 +1035,11 @@
                 <option value="0">Unlimited (Aggressive)</option>
               </select>
             </div>
+            <label class="engine-chip" title="Sends a single benign differential canary query on clean 200/404 responses to uncover inline/header-stripped WAFs.">
+              <input id="prober-waf-trigger" type="checkbox">
+              <span class="chip-dot"></span>
+              <span class="chip-label">🎯 WAF Trigger Probe</span>
+            </label>
             <button type="button" class="term-btn" onclick="document.getElementById('prober-hosts').value = ''; updateProberCount();">Clear</button>
           </div>
         </div>
@@ -1279,6 +1288,133 @@
                 </tr>
               </thead>
               <tbody id="perm-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- ==================================================================== -->
+    <!-- VIEW 7: DIRECT IP WAF & ORIGIN DETECTOR                              -->
+    <!-- ==================================================================== -->
+    <div id="view-ipwaf" class="platform-view hidden">
+      <section class="card hero">
+        <div class="brand-row">
+          <div>
+            <div class="eyebrow-badge">
+              <span class="pulse-dot"></span>
+              <span>DIRECT IP &amp; EDGE INTELLIGENCE</span>
+            </div>
+            <h2>IP WAF &amp; Direct Origin Detector</h2>
+          </div>
+          <div class="brand-right">
+            <div class="developer-pill">
+              <span class="dev-badge-dot"></span>
+              <span class="dev-text">Open Source <strong class="dev-author">Community Edition</strong></span>
+            </div>
+          </div>
+        </div>
+        <p class="muted">Enter one or multiple IPv4/IPv6 addresses to determine whether each IP belongs to a Cloud WAF/CDN edge or a Direct Origin server using passive CIDR/ASN/PTR/Shodan correlation or optional active HTTP/TLS verification.</p>
+
+        <div class="batch-input-card">
+          <div class="prober-input-top">
+            <label class="batch-label" for="ipwaf-input">
+              <span>TARGET IP ADDRESSES (IPV4 / IPV6 — ONE PER LINE OR COMMA SEPARATED)</span>
+              <span id="ipwaf-count-badge" class="badge badge-cached">0 IPs</span>
+            </label>
+            <button type="button" class="action-btn" onclick="importCurrentScanIPs()" style="font-size: 11px;">
+              📥 Import IPs from Current Scan
+            </button>
+          </div>
+          <textarea id="ipwaf-input" class="batch-textarea" rows="5" placeholder="104.21.5.12&#10;3.33.251.168&#10;18.209.113.130&#10;2606:4700::1111" spellcheck="false" oninput="updateIpWafCount()"></textarea>
+
+          <div class="toggle-row" style="margin-top: 12px; align-items: center; flex-wrap: wrap; gap: 10px;">
+            <label class="engine-chip chip-active" title="On (Default) = Probes HTTPS/HTTP headers, TLS certificate Issuer/Subject/SANs on target IP. Uncheck = 100% Passive Stealth (0 packets sent directly to target IP).">
+              <input id="ipwaf-active-probe" type="checkbox" checked onchange="syncIpWafActiveState()">
+              <span class="chip-dot"></span>
+              <span class="chip-label">⚡ Active HTTP/TLS WAF Scan (Uncheck = Passive Only)</span>
+            </label>
+            <label class="engine-chip" title="Sends 1 harmless differential trigger query during active probing to expose hidden/inline WAFs (ModSecurity, AWS WAF, custom 403s).">
+              <input id="ipwaf-waf-trigger" type="checkbox" onchange="ensureIpWafActiveChecked()">
+              <span class="chip-dot"></span>
+              <span class="chip-label">🎯 Differential WAF Trigger</span>
+            </label>
+            <label class="engine-chip" title="Requires Target Domain below. Compares direct IP response (Host: domain) against the live public website to confirm WAF Bypass / True Origin.">
+              <input id="ipwaf-verify-origin" type="checkbox" onchange="ensureIpWafActiveChecked()">
+              <span class="chip-dot"></span>
+              <span class="chip-label">🔥 Confirm True Origin</span>
+            </label>
+            <input id="ipwaf-host-header" type="text" placeholder="Target Domain / Host header (for Active Probe & Origin Verify, e.g. app.example.com)" style="flex: 1; min-width: 240px; height: 34px; padding: 0 10px; background: #0f0f0f; border: 1px solid #2b2b2b; border-radius: 6px; color: #f5f5f5; font-size: 12px;" spellcheck="false">
+          </div>
+
+          <div class="batch-controls" style="margin-top: 12px;">
+            <button id="ipwaf-scan-btn" type="button" class="btn-primary" onclick="runIpWafAnalysis()">
+              <span>Detect WAF / Origin</span>
+            </button>
+            <button type="button" class="term-btn" onclick="document.getElementById('ipwaf-input').value = ''; updateIpWafCount();">Clear</button>
+          </div>
+
+          <div style="margin-top: 14px; padding-top: 12px; border-top: 1px dashed rgba(255,255,255,0.08); display: flex; gap: 10px; flex-wrap: wrap; align-items: center;">
+            <span style="font-size: 11px; color: var(--muted); font-weight: 700;">PASSIVE DOMAIN NS / MX / SPF ORIGIN HINT:</span>
+            <input id="ipwaf-dns-domain" type="text" placeholder="Root domain (e.g. example.com)" style="flex: 1; min-width: 200px; height: 32px; padding: 0 10px; background: #0f0f0f; border: 1px solid #2b2b2b; border-radius: 6px; color: #f5f5f5; font-size: 12px;" spellcheck="false">
+            <button id="ipwaf-dns-btn" type="button" class="term-btn" onclick="runDomainDnsWafAudit()">Check NS / SPF / MX</button>
+          </div>
+          <div id="ipwaf-dns-results" class="hidden" style="margin-top: 10px; padding: 10px 12px; background: rgba(15,23,42,0.55); border: 1px solid rgba(56,189,248,0.22); border-radius: 8px; font-size: 12px;"></div>
+        </div>
+
+        <div id="ipwaf-notice" class="status idle hidden" style="margin-top: 14px;" aria-live="polite">
+          <span class="dot"></span>
+          <span class="text" id="ipwaf-notice-text"></span>
+        </div>
+
+        <!-- Metrics Grid -->
+        <div id="ipwaf-metrics" class="diff-metric-grid hidden" style="margin-top: 20px;">
+          <div class="metric-card metric-unchanged">
+            <div class="metric-val" id="ipwaf-metric-total">0</div>
+            <div class="metric-lbl">Total IPs Checked</div>
+          </div>
+          <div class="metric-card" style="border-color: rgba(59, 130, 246, 0.35);">
+            <div class="metric-val" style="color: #60a5fa;" id="ipwaf-metric-waf">0</div>
+            <div class="metric-lbl">🛡️ WAF / CDN Protected</div>
+          </div>
+          <div class="metric-card metric-added">
+            <div class="metric-val" id="ipwaf-metric-origin">0</div>
+            <div class="metric-lbl">🔥 Cloud / Origin Candidates</div>
+          </div>
+          <div class="metric-card">
+            <div class="metric-val" id="ipwaf-metric-other">0</div>
+            <div class="metric-lbl">⚪ Unclassified / Private</div>
+          </div>
+        </div>
+
+        <!-- Results Table -->
+        <div id="ipwaf-results-box" class="prober-results-container hidden" style="margin-top: 24px;">
+          <div class="filter-row">
+            <div class="filter-wrapper">
+              <span class="filter-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg></span>
+              <input id="ipwaf-filter-input" type="text" placeholder="Filter by IP, WAF provider (Cloudflare, AWS), ASN, country, or hostname..." oninput="filterIpWafResults()">
+            </div>
+            <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+              <button type="button" class="term-btn" onclick="copyIpWafCategory('waf_cdn')">Copy WAF IPs</button>
+              <button type="button" class="term-btn" onclick="copyIpWafCategory('origin_candidate')">Copy Origin IPs</button>
+              <button type="button" class="term-btn" onclick="exportIpWafCSV()">CSV</button>
+              <button type="button" class="term-btn" onclick="exportIpWafJSON()">JSON</button>
+            </div>
+          </div>
+
+          <div class="table-responsive" style="margin-top: 14px;">
+            <table class="cyber-table" id="ipwaf-table">
+              <thead>
+                <tr>
+                  <th>IP Address</th>
+                  <th>Verdict</th>
+                  <th>Provider &amp; ASN</th>
+                  <th>Confidence &amp; Signals</th>
+                  <th>Hostnames / Active Probe</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody id="ipwaf-tbody"></tbody>
             </table>
           </div>
         </div>
@@ -1632,11 +1768,29 @@
       });
     }
 
+    function isIpLiteralInput(val) {
+      const cleaned = (val || '').trim().replace(/^https?:\/\//i, '').split('/')[0].replace(/^\[|\]$/g, '');
+      const ipv4Re = /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
+      const ipv6Re = /^[0-9a-f:]+$/i;
+      return ipv4Re.test(cleaned) || (cleaned.includes(':') && ipv6Re.test(cleaned));
+    }
+
     async function startScan() {
       const domainInput = document.getElementById('domain');
       const domain = domainInput.value.trim().toLowerCase();
       if (!domain) {
         setStatus('error', 'Please enter a target domain.');
+        return;
+      }
+
+      if (isIpLiteralInput(domain)) {
+        const ipInput = document.getElementById('ipwaf-input');
+        if (ipInput) {
+          ipInput.value = domain;
+          updateIpWafCount();
+        }
+        switchPlatformTab('ipwaf');
+        runIpWafAnalysis();
         return;
       }
 
@@ -1983,6 +2137,23 @@
           mainMetaEl.appendChild(targetBadge);
         }
         mainShowcase.classList.remove('hidden');
+        const dnsWaf = data.dns_waf_intel;
+        if (dnsWaf && ((dnsWaf.ns_waf_providers && dnsWaf.ns_waf_providers.length) || (dnsWaf.origin_leak_candidates && dnsWaf.origin_leak_candidates.length))) {
+          if (dnsWaf.ns_waf_providers && dnsWaf.ns_waf_providers.length) {
+            const nsBadge = document.createElement('span');
+            nsBadge.className = 'badge badge-cname';
+            nsBadge.textContent = `NS: ${dnsWaf.ns_waf_providers.join(', ')}`;
+            nsBadge.title = `Authoritative NS indicates DNS/WAF Proxy (${(dnsWaf.nameservers || []).join(', ')})`;
+            mainMetaEl.appendChild(nsBadge);
+          }
+          if (dnsWaf.origin_leak_candidates && dnsWaf.origin_leak_candidates.length) {
+            const leakBadge = document.createElement('span');
+            leakBadge.className = 'badge badge-origin-ip';
+            leakBadge.textContent = `SPF/MX Origin Hints: ${dnsWaf.origin_leak_candidates.length}`;
+            leakBadge.title = dnsWaf.origin_leak_candidates.map(c => `${c.ip} (${c.source})`).join(', ');
+            mainMetaEl.appendChild(leakBadge);
+          }
+        }
       }
 
       currentResults = data.results || [];
@@ -3674,7 +3845,8 @@
             timeout: 4.0,
             concurrency: 25,
             rate_limit: document.getElementById('prober-rate-limit') ? parseInt(document.getElementById('prober-rate-limit').value, 10) : 15,
-            selected_resolver: document.getElementById('prober-resolver-target') ? document.getElementById('prober-resolver-target').value : 'all'
+            selected_resolver: document.getElementById('prober-resolver-target') ? document.getElementById('prober-resolver-target').value : 'all',
+            waf_trigger: Boolean(document.getElementById('prober-waf-trigger') && document.getElementById('prober-waf-trigger').checked)
           })
         });
         const data = await res.json();
@@ -3746,8 +3918,9 @@
         const titleText = r.title ? r.title : `<span style="color:var(--muted); font-style:italic;">None</span>`;
         let serverText = `<span style="color:var(--muted); font-style:italic;">Hidden</span>`;
         if (r.waf_detected && r.waf_provider) {
-          const btype = r.waf_badge || 'waf';
-          serverText = `<span class="badge badge-waf badge-waf-${btype}">${r.waf_provider}</span>`;
+          const btype = escapeHtml(r.waf_badge || 'waf');
+          const evTitle = escapeHtml(r.waf_evidence || r.waf_provider);
+          serverText = `<span class="badge badge-waf badge-waf-${btype}" title="${evTitle}">${escapeHtml(r.waf_provider)}</span>`;
         } else if (r.server && r.server !== '—') {
           serverText = `<span style="font-size:12px; color:var(--text-dim);">${r.server}</span>`;
         }
@@ -4247,6 +4420,339 @@
       } catch (err) {
         console.error('Failed to compute diff', err);
       }
+    }
+
+    /* ==========================================================================
+       VIEW 7: DIRECT IP WAF & ORIGIN DETECTOR
+       ========================================================================== */
+    let currentIpWafResults = [];
+
+    function updateIpWafCount() {
+      const el = document.getElementById('ipwaf-input');
+      const badge = document.getElementById('ipwaf-count-badge');
+      if (!el || !badge) return;
+      const tokens = el.value.split(/[\r\n,\s]+/).map(x => x.trim()).filter(Boolean);
+      badge.textContent = `${tokens.length} IP${tokens.length === 1 ? '' : 's'}`;
+    }
+
+    function importCurrentScanIPs() {
+      const ips = new Set();
+      (currentResults || []).forEach(r => {
+        if (r.primary_ip) ips.add(r.primary_ip);
+        (r.dns_ips || []).forEach(ip => { if (ip) ips.add(ip); });
+      });
+      if (ips.size === 0) {
+        alert('No resolved IPs found in current scan yet. Run a domain scan with DNS validation first.');
+        return;
+      }
+      const el = document.getElementById('ipwaf-input');
+      if (el) {
+        el.value = Array.from(ips).join('\n');
+        updateIpWafCount();
+      }
+      switchPlatformTab('ipwaf');
+    }
+
+    function syncIpWafActiveState() {
+      const activeEl = document.getElementById('ipwaf-active-probe');
+      if (!activeEl || activeEl.checked) return;
+      const trigEl = document.getElementById('ipwaf-waf-trigger');
+      const verEl = document.getElementById('ipwaf-verify-origin');
+      if (trigEl) trigEl.checked = false;
+      if (verEl) verEl.checked = false;
+    }
+
+    function ensureIpWafActiveChecked() {
+      const activeEl = document.getElementById('ipwaf-active-probe');
+      const trigEl = document.getElementById('ipwaf-waf-trigger');
+      const verEl = document.getElementById('ipwaf-verify-origin');
+      if (activeEl && ((trigEl && trigEl.checked) || (verEl && verEl.checked))) {
+        activeEl.checked = true;
+      }
+    }
+
+    async function runIpWafAnalysis() {
+      const el = document.getElementById('ipwaf-input');
+      const rawText = el ? el.value.trim() : '';
+      if (!rawText) {
+        alert('Please enter at least one IPv4 or IPv6 address.');
+        return;
+      }
+
+      const activeProbe = Boolean(document.getElementById('ipwaf-active-probe') && document.getElementById('ipwaf-active-probe').checked);
+      const wafTrigger = Boolean(document.getElementById('ipwaf-waf-trigger') && document.getElementById('ipwaf-waf-trigger').checked);
+      const verifyOrigin = Boolean(document.getElementById('ipwaf-verify-origin') && document.getElementById('ipwaf-verify-origin').checked);
+      const hostHeader = (document.getElementById('ipwaf-host-header') ? document.getElementById('ipwaf-host-header').value : '').trim();
+      const anyActive = activeProbe || wafTrigger || verifyOrigin;
+      if (verifyOrigin && !hostHeader) {
+        alert('Enter the Target Domain / Host header to verify True Origin (WAF Bypass).');
+        return;
+      }
+      const btn = document.getElementById('ipwaf-scan-btn');
+      const notice = document.getElementById('ipwaf-notice');
+      const noticeText = document.getElementById('ipwaf-notice-text');
+      const metrics = document.getElementById('ipwaf-metrics');
+      const resultsBox = document.getElementById('ipwaf-results-box');
+      const tbody = document.getElementById('ipwaf-tbody');
+
+      btn.disabled = true;
+      btn.innerHTML = anyActive ? '<span>⏳ Running Active + Passive WAF Check...</span>' : '<span>⏳ Running Passive IP Intelligence...</span>';
+      if (notice && noticeText) {
+        notice.className = 'status loading';
+        noticeText.textContent = anyActive
+          ? 'Probing HTTP/HTTPS headers, TLS cert Issuer/Subject/SANs & correlating CIDR/ASN/RDAP/Shodan intel...'
+          : 'Correlating local CIDR ranges, Team Cymru ASN, RDAP, PTR & Shodan InternetDB (0 packets to target IP)...';
+      }
+      metrics.classList.remove('hidden');
+      resultsBox.classList.remove('hidden');
+      tbody.innerHTML = '<tr><td colspan="6" style="text-align:center; color:var(--accent-cyan); padding:24px;">Analyzing IP address intelligence...</td></tr>';
+
+      try {
+        const res = await fetch('/api/intel/ip', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ips: rawText,
+            active_probe: activeProbe,
+            waf_trigger: wafTrigger,
+            verify_origin: verifyOrigin,
+            host_header: hostHeader,
+            include_passive_enrich: true
+          })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'IP WAF inspection failed');
+
+        currentIpWafResults = data.results || [];
+        renderIpWafDashboard(data);
+        if (notice && noticeText) {
+          notice.className = 'status success';
+          const badNote = (data.invalid_ips && data.invalid_ips.length)
+            ? ` (Ignored invalid: ${data.invalid_ips.slice(0, 3).join(', ')})`
+            : '';
+          const confirmedNote = data.confirmed_origin_count ? ` • 🔥 ${data.confirmed_origin_count} Confirmed WAF Bypass!` : '';
+          noticeText.textContent = `Checked ${data.total_checked || 0} IP(s) in ${data.mode || 'passive'} mode${confirmedNote}${badNote}.`;
+        }
+      } catch (err) {
+        if (notice && noticeText) {
+          notice.className = 'status error';
+          noticeText.textContent = err.message || 'Inspection failed';
+        }
+        tbody.innerHTML = `<tr><td colspan="6" style="text-align:center; color:#f87171; padding:24px;">${escapeHtml(err.message || 'Inspection failed')}</td></tr>`;
+      } finally {
+        btn.disabled = false;
+        btn.innerHTML = '<span>Detect WAF / Origin</span>';
+      }
+    }
+
+    function renderIpWafDashboard(data) {
+      document.getElementById('ipwaf-metric-total').textContent = data.total_checked || 0;
+      document.getElementById('ipwaf-metric-waf').textContent = data.waf_count || 0;
+      document.getElementById('ipwaf-metric-origin').textContent = data.origin_count || 0;
+      document.getElementById('ipwaf-metric-other').textContent = (data.unknown_count || 0) + (data.private_count || 0);
+      renderIpWafTable();
+    }
+
+    function filterIpWafResults() {
+      renderIpWafTable();
+    }
+
+    function renderIpWafTable() {
+      const tbody = document.getElementById('ipwaf-tbody');
+      const query = (document.getElementById('ipwaf-filter-input') ? document.getElementById('ipwaf-filter-input').value : '').trim().toLowerCase();
+      const filtered = (currentIpWafResults || []).filter(r => {
+        if (!query) return true;
+        const blob = [
+          r.ip, r.verdict_label, r.waf_provider, r.network_provider,
+          r.asn_org, r.rdap_org, r.asn ? `as${r.asn}` : '', r.country_name,
+          r.ptr_hostname, ...(r.shodan_hostnames || []), ...(r.tls_sans || []), ...(r.evidence_items || [])
+        ].join(' ').toLowerCase();
+        return blob.includes(query);
+      });
+
+      if (filtered.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="6" style="text-align:center; color:var(--muted); padding:24px;">No matching IP inspection records.</td></tr>';
+        return;
+      }
+
+      tbody.innerHTML = '';
+      filtered.forEach(r => {
+        const tr = document.createElement('tr');
+        let verdictBadge = `<span class="badge badge-server-pill">${escapeHtml(r.verdict_label || 'Unknown')}</span>`;
+        if (r.verdict === 'waf_cdn') {
+          const btype = escapeHtml(r.badge_type || 'cloudflare');
+          verdictBadge = `<span class="badge badge-waf badge-waf-${btype}">🛡️ ${escapeHtml(r.waf_provider || 'WAF / CDN')}</span>`;
+        } else if (r.is_confirmed_origin) {
+          verdictBadge = `<span class="badge badge-origin-ip">🔥 CONFIRMED WAF BYPASS (${escapeHtml(r.waf_provider || 'Origin')})</span>`;
+        } else if (r.verdict === 'origin_candidate') {
+          verdictBadge = `<span class="badge badge-origin-pill">🔥 Origin / ${escapeHtml(r.waf_provider || 'Direct')}</span>`;
+        } else if (r.verdict === 'private') {
+          verdictBadge = `<span class="badge badge-cached">🔒 Private / Reserved</span>`;
+        }
+
+        const asnLine = r.asn ? `AS${r.asn}${r.asn_org ? ' • ' + r.asn_org : ''}` : (r.network_provider || 'Unknown');
+        const rdapLine = r.rdap_org ? `<div style="font-size:11px; color:var(--accent-cyan);">RDAP: ${escapeHtml(r.rdap_org)}</div>` : '';
+        const evidenceHtml = (r.evidence_items || []).slice(0, 5).map(ev => `<div style="font-size:11px; color:var(--muted);">${escapeHtml(ev)}</div>`).join('') || '<span style="color:var(--muted); font-size:11px;">No matching signals</span>';
+
+        const extraLines = [];
+        if (r.ptr_hostname) extraLines.push(`<div><strong>PTR:</strong> ${escapeHtml(r.ptr_hostname)}</div>`);
+        if (r.shodan_hostnames && r.shodan_hostnames.length) extraLines.push(`<div><strong>Shodan:</strong> ${escapeHtml(r.shodan_hostnames.slice(0, 3).join(', '))}</div>`);
+        if (r.tls_sans && r.tls_sans.length) extraLines.push(`<div><strong>TLS SAN:</strong> ${escapeHtml(r.tls_sans.slice(0, 3).join(', '))}</div>`);
+        if (r.tls_cert && (r.tls_cert.subject_cn || r.tls_cert.issuer_org || r.tls_cert.issuer_cn)) {
+          const certMeta = [r.tls_cert.subject_cn, r.tls_cert.issuer_org || r.tls_cert.issuer_cn].filter(Boolean).join(' / ');
+          if (certMeta) extraLines.push(`<div><strong>TLS Cert:</strong> ${escapeHtml(certMeta)}</div>`);
+        }
+        if (r.http_probe && r.http_probe.probed) {
+          if (r.http_probe.reachable) {
+            const trigTxt = r.http_probe.trigger_status ? ` | Trigger HTTP ${r.http_probe.trigger_status}` : '';
+            extraLines.push(`<div><strong>HTTP:</strong> ${escapeHtml(String(r.http_probe.proto || '').toUpperCase())} ${r.http_probe.status_code} (${escapeHtml(r.http_probe.server || '—')})${escapeHtml(trigTxt)}</div>`);
+          } else {
+            extraLines.push(`<div style="color:var(--muted);">HTTP unreachable (${escapeHtml(r.http_probe.error || 'timeout')})</div>`);
+          }
+        }
+        if (r.origin_verification && r.origin_verification.evidence) {
+          extraLines.push(`<div style="color:${r.is_confirmed_origin ? '#4ade80' : '#fbbf24'};"><strong>Origin Verify:</strong> ${escapeHtml(r.origin_verification.evidence)}</div>`);
+        }
+
+        tr.innerHTML = `
+          <td>
+            <div style="font-family:var(--font-mono); font-weight:600; color:#fff;">${escapeHtml(r.ip)}</div>
+            <div style="font-size:11px; color:var(--muted);">${escapeHtml(r.country_flag || '🌐')} ${escapeHtml(r.country_name || 'Global')} (IPv${r.version || 4})</div>
+          </td>
+          <td>${verdictBadge}</td>
+          <td>
+            <div style="font-size:12.5px; color:#f1f5f9;">${escapeHtml(r.waf_provider || 'Unknown')}</div>
+            <div style="font-size:11px; color:var(--muted);">${escapeHtml(asnLine)}</div>
+            ${rdapLine}
+          </td>
+          <td>
+            <div style="margin-bottom:4px;"><span class="badge badge-conf-high">${escapeHtml((r.confidence || 'none').toUpperCase())}</span></div>
+            ${evidenceHtml}
+          </td>
+          <td style="font-size:11.5px; font-family:var(--font-mono);">${extraLines.join('') || '<span style="color:var(--muted);">—</span>'}</td>
+          <td>
+            <button type="button" class="row-copy-btn" onclick="navigator.clipboard.writeText('${escapeHtml(r.ip)}'); this.textContent='✓'; setTimeout(()=>this.textContent='⎘', 1200);" title="Copy IP">⎘</button>
+          </td>
+        `;
+        tbody.appendChild(tr);
+      });
+    }
+
+    async function copyIpWafCategory(verdictType) {
+      const ips = (currentIpWafResults || []).filter(r => r.verdict === verdictType).map(r => r.ip);
+      if (ips.length === 0) {
+        alert(`No IPs matching "${verdictType}" to copy.`);
+        return;
+      }
+      await navigator.clipboard.writeText(ips.join('\n'));
+      alert(`Copied ${ips.length} IP(s) to clipboard.`);
+    }
+
+    function exportIpWafCSV() {
+      if (!currentIpWafResults.length) {
+        alert('No IP analysis results to export.');
+        return;
+      }
+      const headers = ['ip', 'version', 'mode', 'verdict', 'waf_provider', 'network_provider', 'confidence', 'asn', 'asn_org', 'rdap_org', 'is_confirmed_origin', 'country', 'ptr_hostname'];
+      const rows = [headers.join(',')];
+      currentIpWafResults.forEach(r => {
+        rows.push([
+          r.ip || '', r.version || '', r.mode || '', r.verdict || '',
+          `"${(r.waf_provider || '').replace(/"/g, '""')}"`,
+          `"${(r.network_provider || '').replace(/"/g, '""')}"`,
+          r.confidence || '', r.asn || '',
+          `"${(r.asn_org || '').replace(/"/g, '""')}"`,
+          `"${(r.rdap_org || '').replace(/"/g, '""')}"`,
+          r.is_confirmed_origin ? 'YES' : 'NO',
+          `"${(r.country_name || '').replace(/"/g, '""')}"`,
+          `"${(r.ptr_hostname || '').replace(/"/g, '""')}"`,
+        ].join(','));
+      });
+      const blob = new Blob([rows.join('\n')], { type: 'text/csv;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `subzero_ip_waf_report_${Date.now()}.csv`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    }
+
+    async function runDomainDnsWafAudit() {
+      const domEl = document.getElementById('ipwaf-dns-domain');
+      const box = document.getElementById('ipwaf-dns-results');
+      const btn = document.getElementById('ipwaf-dns-btn');
+      const domain = domEl ? domEl.value.trim().toLowerCase() : '';
+      if (!domain) {
+        alert('Enter a root domain (e.g. example.com).');
+        return;
+      }
+      btn.disabled = true;
+      btn.textContent = 'Checking DNS...';
+      box.classList.remove('hidden');
+      box.innerHTML = '<span style="color:var(--accent-cyan);">Querying public NS, MX &amp; SPF records...</span>';
+
+      try {
+        const res = await fetch('/api/intel/domain-waf', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ domain })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Domain DNS audit failed');
+
+        const parts = [];
+        const nsWaf = (data.ns_waf_providers || []).length ? data.ns_waf_providers.join(', ') : 'None matched in NS';
+        parts.push(`<div><strong>NS WAF Proxy:</strong> ${escapeHtml(nsWaf)} <span style="color:var(--muted);">(${escapeHtml((data.nameservers || []).slice(0, 3).join(', ') || 'no NS')})</span></div>`);
+        const leaks = data.origin_leak_candidates || [];
+        if (leaks.length) {
+          const items = leaks.map(c => `${escapeHtml(c.ip)} [${escapeHtml(c.source)} • ${escapeHtml(c.provider)}]`).join('; ');
+          parts.push(`<div style="margin-top:4px; color:#fbbf24;"><strong>SPF/MX Non-WAF IPs:</strong> ${items}</div>`);
+          parts.push(`<div style="margin-top:6px;"><button type="button" class="action-btn" onclick="loadDnsLeakIpsIntoDetector()" style="font-size:11px;">📥 Load Leaked IPs &amp; Set Target Domain</button></div>`);
+          window._lastDnsLeakIps = leaks.map(c => c.ip);
+          window._lastDnsLeakDomain = data.domain || domain;
+        } else {
+          parts.push(`<div style="margin-top:4px; color:var(--muted);">No direct non-WAF Origin IPs found in SPF/MX records.</div>`);
+          window._lastDnsLeakIps = [];
+        }
+        box.innerHTML = parts.join('');
+      } catch (err) {
+        box.innerHTML = `<span style="color:#f87171;">${escapeHtml(err.message || 'DNS check failed')}</span>`;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Check NS / SPF / MX';
+      }
+    }
+
+    function loadDnsLeakIpsIntoDetector() {
+      const ips = window._lastDnsLeakIps || [];
+      if (!ips.length) return;
+      const ipEl = document.getElementById('ipwaf-input');
+      const hostEl = document.getElementById('ipwaf-host-header');
+      if (ipEl) {
+        ipEl.value = ips.join('\n');
+        updateIpWafCount();
+      }
+      if (hostEl && window._lastDnsLeakDomain) {
+        hostEl.value = window._lastDnsLeakDomain;
+      }
+    }
+
+    function exportIpWafJSON() {
+      if (!currentIpWafResults.length) {
+        alert('No IP analysis results to export.');
+        return;
+      }
+      const blob = new Blob([JSON.stringify(currentIpWafResults, null, 2)], { type: 'application/json;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `subzero_ip_waf_report_${Date.now()}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
     }
 
     // Dynamic Polymorphic Interactive Light Tracking

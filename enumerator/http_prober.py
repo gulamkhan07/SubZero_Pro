@@ -19,7 +19,14 @@ import dns.resolver
 import requests
 import urllib3
 from enumerator.intelligence.correlation import GLOBAL_CORRELATION_ENGINE
-from enumerator.ip_intel import detect_waf_from_http, classify_ips, classify_ip, get_ip_geo
+from enumerator.ip_intel import (
+    detect_waf_from_http,
+    extract_tls_cert_from_response,
+    probe_waf_trigger_differential,
+    classify_ips,
+    classify_ip,
+    get_ip_geo,
+)
 
 # Suppress insecure HTTPS warning for internal/self-signed certs during probing
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -183,6 +190,7 @@ def _probe_single_host(
     known_ip: str = "",
     rate_limiter: Optional[_HttpRateLimiter] = None,
     known_cname: str = "",
+    waf_trigger: bool = False,
 ) -> dict:
     host = host.strip().lower()
     if not host:
@@ -210,6 +218,9 @@ def _probe_single_host(
                 stream=True
             )
             elapsed_ms = int((time.perf_counter() - t_start) * 1000)
+
+            # Extract peer TLS metadata while stream socket is still open (0 extra round-trips)
+            tls_cert = extract_tls_cert_from_response(r) if url.startswith("https://") else None
 
             # Read up to 32KB across chunks for title and WAF challenge extraction
             body_chunk = _read_body_preview(r, 32768)
@@ -243,7 +254,18 @@ def _probe_single_host(
                 init_status = getattr(first_h, 'status_code', 0)
                 waf_info = detect_waf_from_http(init_headers, "", init_status)
             else:
-                waf_info = detect_waf_from_http(headers_dict, body_chunk, status)
+                waf_info = detect_waf_from_http(headers_dict, body_chunk, status, tls_info=tls_cert)
+                if waf_trigger and waf_info is None:
+                    if rate_limiter is not None:
+                        rate_limiter.acquire()
+                    waf_info = probe_waf_trigger_differential(
+                        final_url or url,
+                        headers=_get_probe_headers(),
+                        baseline_status=status,
+                        baseline_body=body_chunk,
+                        timeout=timeout,
+                        allow_redirects=False,
+                    )
 
             resolved_cname = known_cname.strip().lower().rstrip(".") if known_cname else ""
             if not resolved_cname and not known_ip and resolved_ip and not is_third_party_redirect and not waf_info:
@@ -434,6 +456,7 @@ def probe_hosts(
     results = []
     host_ips_map = host_ips or {}
     host_cnames_map = kwargs.get('host_cnames') or {}
+    waf_trigger = bool(kwargs.get('waf_trigger', False))
     with ThreadPoolExecutor(max_workers=effective_workers) as pool:
         futures = [
             pool.submit(
@@ -444,6 +467,7 @@ def probe_hosts(
                 host_ips_map.get(h, ""),
                 rate_limiter,
                 host_cnames_map.get(h, ""),
+                waf_trigger,
             )
             for h in unique_hosts
         ]

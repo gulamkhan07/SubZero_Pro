@@ -29,7 +29,7 @@ from enumerator.providers import (
 from enumerator.normalizer import normalize_subdomains, valid_domain
 from enumerator.active_scanner import dns_brute_force
 from enumerator.dns_resolver import check_domain_multi_resolver, PUBLIC_RESOLVERS
-from enumerator.ip_intel import classify_ips
+from enumerator.ip_intel import classify_ips, fetch_domain_dns_waf_intel, inspect_ips_waf, parse_ip_inputs
 from enumerator.http_prober import probe_hosts
 from enumerator.cname_auditor import audit_hosts
 from enumerator.permutation_engine import generate_permutations, scan_permutations
@@ -171,6 +171,8 @@ def run_cli_scan(
     run_nested: bool = False,
     shodan_free: bool = True,
     check_axfr: bool = False,
+    waf_trigger: bool = False,
+    dns_waf: bool = False,
     silent: bool = False,
     verbose: bool = False,
     rate_limit: int = 0,
@@ -206,6 +208,17 @@ def run_cli_scan(
                 log_info("Zone transfer rejected by authoritative nameservers (Standard/Secure).", silent)
         except Exception as exc:
             errors.append(f"axfr: {exc}")
+
+    # 1b. Passive Domain DNS NS/MX/SPF WAF & Origin-Leak Audit (if requested)
+    dns_waf_data: Dict[str, Any] = {}
+    if dns_waf:
+        log_info("Checking apex NS, MX & SPF records for passive WAF & origin-leak hints...", silent)
+        try:
+            dns_waf_data = fetch_domain_dns_waf_intel(domain, timeout=3.0, specific_resolver=selected_resolver)
+            for ev_item in dns_waf_data.get('evidence_items', []):
+                log_info(f"[DNS-WAF] {ev_item}", silent)
+        except Exception as exc:
+            errors.append(f"dns_waf: {exc}")
 
     # 2. Wildcard DNS Detection (Early Check)
     wc_info = {'is_wildcard': False, 'wildcard_ips': [], 'wildcard_cnames': []}
@@ -442,6 +455,8 @@ def run_cli_scan(
         try:
             if probe_rate and probe_rate > 0:
                 probe_kwargs['rate_limit'] = float(probe_rate)
+            if waf_trigger:
+                probe_kwargs['waf_trigger'] = True
             probes = probe_hosts(list(found_by.keys()), **probe_kwargs)
             for p in probes:
                 probe_results[p['host']] = p
@@ -513,6 +528,7 @@ def run_cli_scan(
         'elapsed': elapsed,
         'cname_audits': cname_results,
         'axfr_audit': axfr_data,
+        'dns_waf_intel': dns_waf_data,
     }
 
 
@@ -637,6 +653,124 @@ def display_terminal_summary(scan_data: Dict[str, Any], only_resolved: bool = Fa
 # ---------------------------------------------------------------------------
 # CLI Argument Parser & Entrypoint
 # ---------------------------------------------------------------------------
+def _write_ip_outputs(
+    report: Dict[str, Any],
+    txt_path: str = None,
+    json_path: str = None,
+    csv_path: str = None,
+):
+    """Exports IP WAF inspection findings to TXT, JSON, or CSV."""
+    results = report.get('results', [])
+    if txt_path:
+        with open(txt_path, 'w', encoding='utf-8') as f:
+            for r in results:
+                f.write(f"{r.get('ip')}\t{r.get('waf_provider', 'None')}\t{r.get('verdict', 'unknown')}\t{r.get('confidence', 'none')}\n")
+    if json_path:
+        with open(json_path, 'w', encoding='utf-8') as f:
+            json.dump(report, f, indent=2)
+    if csv_path:
+        with open(csv_path, 'w', encoding='utf-8', newline='') as f:
+            writer = csv.writer(f)
+            writer.writerow([
+                'IP', 'Version', 'Mode', 'Verdict', 'WAF/Service Provider',
+                'Network Provider', 'Confidence', 'ASN', 'ASN Org', 'RDAP Org', 'Country',
+                'Origin Bypass Confirmed', 'PTR', 'Shodan Hostnames', 'TLS SANs', 'Evidence'
+            ])
+            for r in results:
+                writer.writerow([
+                    r.get('ip', ''),
+                    r.get('version', ''),
+                    r.get('mode', ''),
+                    r.get('verdict', ''),
+                    r.get('waf_provider', ''),
+                    r.get('network_provider', ''),
+                    r.get('confidence', ''),
+                    r.get('asn') or '',
+                    r.get('asn_org', ''),
+                    r.get('rdap_org', ''),
+                    r.get('country_name', ''),
+                    'YES' if r.get('is_confirmed_origin') else 'NO',
+                    r.get('ptr_hostname', ''),
+                    '; '.join(r.get('shodan_hostnames', [])),
+                    '; '.join(r.get('tls_sans', [])),
+                    ' | '.join(r.get('evidence_items', [])),
+                ])
+
+
+def run_cli_ip_inspect(
+    raw_ips: Any,
+    *,
+    active_probe: bool = True,
+    waf_trigger: bool = False,
+    verify_origin: bool = False,
+    host_header: str = "",
+    txt_path: str = None,
+    json_path: str = None,
+    csv_path: str = None,
+    silent: bool = False,
+) -> int:
+    """Runs direct IP WAF/Origin inspection and renders CLI output."""
+    valid_ips, invalid_ips = parse_ip_inputs(raw_ips)
+    if not valid_ips:
+        log_error(f"No valid IPv4/IPv6 addresses provided ({', '.join(invalid_ips) or 'empty input'}).", silent)
+        return 1
+
+    if invalid_ips and not silent:
+        log_warn(f"Ignored invalid IP token(s): {', '.join(invalid_ips)}", silent)
+
+    effective_active = bool(active_probe or waf_trigger or verify_origin)
+    mode_bits = ["Active HTTP/TLS"]
+    if waf_trigger:
+        mode_bits.append("Differential WAF Trigger")
+    if verify_origin:
+        mode_bits.append("Origin Bypass Verify")
+    mode_label = (" + ".join(mode_bits) + " + Passive Intel") if effective_active else "Passive Stealth (0 packets to target IP)"
+    if not silent:
+        log_info(f"Inspecting {len(valid_ips)} IP address(es) [{mode_label}]...", silent)
+
+    extra_kwargs: Dict[str, Any] = {}
+    if waf_trigger:
+        extra_kwargs['waf_trigger'] = True
+    if verify_origin:
+        extra_kwargs['verify_origin'] = True
+    report = inspect_ips_waf(
+        valid_ips,
+        active_probe=effective_active,
+        host_header=host_header,
+        **extra_kwargs,
+    )
+    for r in report.get('results', []):
+        if silent:
+            print(f"{r.get('ip')}\t{r.get('waf_provider', 'None')}\t{r.get('verdict', 'unknown')}\t{r.get('confidence', 'none')}")
+        else:
+            print(f"{Colors.BOLD}{r.get('ip')}{Colors.RESET} | {r.get('verdict_label')} | Confidence: {r.get('confidence', 'none').upper()} | {r.get('country_flag', '')} {r.get('country_name', 'Global')}")
+            for ev in r.get('evidence_items', []):
+                print(f"    -> {ev}")
+        sys.stdout.flush()
+
+    if txt_path or json_path or csv_path:
+        _write_ip_outputs(report, txt_path=txt_path, json_path=json_path, csv_path=csv_path)
+        if not silent:
+            if txt_path:
+                log_success(f"IP report saved to: {txt_path}", silent)
+            if json_path:
+                log_success(f"JSON IP report saved to: {json_path}", silent)
+            if csv_path:
+                log_success(f"CSV IP report saved to: {csv_path}", silent)
+
+    if not silent:
+        sys.stderr.write(f"\n{Colors.BOLD}{Colors.CYAN}══════════════════════════════════════════════════════════════════════{Colors.RESET}\n")
+        sys.stderr.write(
+            f"  Total Checked: {report.get('total_checked', 0)} | "
+            f"WAF/CDN: {Colors.BLUE}{report.get('waf_count', 0)}{Colors.RESET} | "
+            f"Origin Candidates: {Colors.YELLOW}{report.get('origin_count', 0)}{Colors.RESET} | "
+            f"Other: {report.get('unknown_count', 0) + report.get('private_count', 0)}\n"
+        )
+        sys.stderr.write(f"{Colors.BOLD}{Colors.CYAN}══════════════════════════════════════════════════════════════════════{Colors.RESET}\n\n")
+        sys.stderr.flush()
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="subzero",
@@ -648,6 +782,8 @@ def build_parser() -> argparse.ArgumentParser:
   subzero -d example.com -s crtsh,sslmate,otx -r --only-resolved -o live_subs.txt
   subzero -dL domains.txt -a -w 5000 -r --probe -oJ output.json
   subzero -d target.com -all --cname --ip-intel -oCSV audit.csv
+  subzero --ip 104.21.5.12
+  subzero --ip 18.209.113.130 --probe --host-header example.com -oJ ip_waf.json
   subzero --check-network
         """
     )
@@ -655,6 +791,7 @@ def build_parser() -> argparse.ArgumentParser:
     target_group = parser.add_argument_group("TARGET SELECTION")
     target_group.add_argument("-d", "--domain", dest="domain", help="Target root domain to enumerate (e.g. example.com)")
     target_group.add_argument("-dL", "-l", "--list", dest="list", help="Path to file containing target domains (one per line)")
+    target_group.add_argument("--ip", dest="ip_target", help="Target IPv4/IPv6 address (or comma-separated IPs) for WAF / Direct Origin detection")
 
     source_group = parser.add_argument_group("RECON ENGINES & EXCLUSIONS")
     source_group.add_argument(
@@ -722,6 +859,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Max requests-per-second (QPS) for HTTP probing with micro-jitter (default: 15, 0 for unlimited)"
     )
     security_group.add_argument("--ip-intel", dest="ip_intel", action="store_true", help="Classify IPs as Direct Origin server vs Cloudflare/CDN/WAF")
+    security_group.add_argument("--passive", dest="passive", action="store_true", help="Run direct IP WAF detection (--ip) in 100%% passive stealth mode (0 packets to target IP)")
+    security_group.add_argument("--host-header", dest="host_header", default="", help="Optional Host header when actively probing an IP (--ip --probe)")
+    security_group.add_argument("--waf-trigger", dest="waf_trigger", action="store_true", help="Send a single harmless differential canary query during active probing to expose hidden/inline WAFs")
+    security_group.add_argument("--dns-waf", dest="dns_waf", action="store_true", help="Passively audit root domain NS, MX & SPF records for WAF proxies and non-WAF origin hints")
     security_group.add_argument("--tls-san", dest="tls_san", action="store_true", help="Direct TLS SAN Certificate Scraper across port 443 of resolved IPs")
     security_group.add_argument("--wildcard", dest="wildcard", action="store_true", help="Detect DNS wildcard catch-all (*.domain) and flag false positives")
     security_group.add_argument("--verify-origin", dest="verify_origin", action="store_true", help="Actively probe candidate Origin IPs (Host header) to verify True Origin / WAF bypass")
@@ -757,16 +898,30 @@ def run_interactive_wizard():
     sys.stderr.write(f"{Colors.BOLD}{Colors.GREEN}══════════════════════════════════════════════════════════════════════{Colors.RESET}\n\n")
     sys.stderr.flush()
 
-    # 1. Target Domain
+    # 1. Target Domain or IP Address
     while True:
         try:
-            domain = input(f"{Colors.BOLD}{Colors.CYAN}[?] Enter Target Domain (e.g. example.com): {Colors.RESET}").strip()
+            domain = input(f"{Colors.BOLD}{Colors.CYAN}[?] Enter Target Domain or IP (e.g. example.com or 104.21.5.12): {Colors.RESET}").strip()
         except (KeyboardInterrupt, EOFError):
             print("\nExiting...")
             sys.exit(0)
+        parsed_ips, _ = parse_ip_inputs(domain)
+        if parsed_ips and not valid_domain(domain):
+            probe_ip_ans = input(f"{Colors.BOLD}[?] Enable Active HTTP/TLS WAF verification (n = 100% Passive Stealth)? (y/n) [default: y]: {Colors.RESET}").strip().lower()
+            use_active = probe_ip_ans not in ('n', 'no')
+            vhost = ""
+            if use_active:
+                vhost = input("  Optional Host header for Origin/WAF testing (e.g. example.com, leave blank to skip): ").strip()
+            run_cli_ip_inspect(
+                parsed_ips,
+                active_probe=use_active,
+                host_header=vhost,
+                silent=False,
+            )
+            return
         if domain and valid_domain(domain):
             break
-        print(f"{Colors.RED}[!] Please enter a valid domain name (e.g. target.com).{Colors.RESET}")
+        print(f"{Colors.RED}[!] Please enter a valid domain name (e.g. target.com) or IPv4/IPv6 address.{Colors.RESET}")
 
     DEFAULT_PASSIVE_TOOLS = list(DEFAULT_PASSIVE_PROVIDERS)
 
@@ -990,6 +1145,24 @@ def main(argv=None):
         list_sources_table()
         sys.exit(0)
 
+    # Direct IP WAF / Origin Inspection mode (--ip)
+    if getattr(args, 'ip_target', None):
+        print_banner(silent=args.silent)
+        exit_code = run_cli_ip_inspect(
+            args.ip_target,
+            active_probe=bool(args.probe or args.waf_trigger or args.verify_origin or not getattr(args, 'passive', False)),
+            waf_trigger=bool(args.waf_trigger),
+            verify_origin=bool(args.verify_origin),
+            host_header=getattr(args, 'host_header', '') or '',
+            txt_path=args.output,
+            json_path=args.json,
+            csv_path=args.csv,
+            silent=args.silent,
+        )
+        if exit_code:
+            sys.exit(exit_code)
+        return
+
     # Collect target domains
     # Launch interactive wizard if explicitly requested
     if args.interactive:
@@ -1032,6 +1205,36 @@ def main(argv=None):
         print_banner(silent=args.silent)
         parser.print_help(sys.stderr)
         sys.exit(1)
+
+    ip_targets: List[str] = []
+    domain_targets: List[str] = []
+    for raw_t in targets:
+        parsed_ips, _ = parse_ip_inputs(raw_t)
+        if parsed_ips and not valid_domain(raw_t):
+            ip_targets.extend(parsed_ips)
+        else:
+            domain_targets.append(raw_t)
+
+    if ip_targets:
+        if not domain_targets:
+            print_banner(silent=args.silent)
+        exit_code = run_cli_ip_inspect(
+            ip_targets,
+            active_probe=bool(args.probe or args.waf_trigger or args.verify_origin or not getattr(args, 'passive', False)),
+            waf_trigger=bool(args.waf_trigger),
+            verify_origin=bool(args.verify_origin),
+            host_header=getattr(args, 'host_header', '') or '',
+            txt_path=args.output if not domain_targets else None,
+            json_path=args.json if not domain_targets else None,
+            csv_path=args.csv if not domain_targets else None,
+            silent=args.silent,
+        )
+        if not domain_targets:
+            if exit_code:
+                sys.exit(exit_code)
+            return
+
+    targets = domain_targets
 
     # Default passive tools (Amass is separate and kept off by default)
     selected_sources = []
@@ -1088,7 +1291,7 @@ def main(argv=None):
             resolve_dns=args.resolve or args.only_resolved or args.tls_san or args.ptr_sweep or args.ip_intel or args.verify_origin,
             selected_resolver=args.resolver,
             audit_cnames=args.cname,
-            probe_http=args.probe,
+            probe_http=args.probe or args.waf_trigger,
             ip_intel=args.ip_intel or args.verify_origin,
             run_permutations=args.permute,
             tls_san=args.tls_san,
@@ -1098,6 +1301,8 @@ def main(argv=None):
             run_nested=args.nested,
             shodan_free=not args.no_shodan_free,
             check_axfr=args.axfr,
+            waf_trigger=bool(args.waf_trigger),
+            dns_waf=bool(args.dns_waf),
             silent=args.silent,
             verbose=args.verbose,
             rate_limit=args.rate,

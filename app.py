@@ -63,6 +63,7 @@ from enumerator.dns_resolver import check_domain_multi_resolver
 from enumerator.http_prober import probe_hosts
 from enumerator.axfr_auditor import check_zone_transfer
 from enumerator.shodan_free import harvest_shodan_internetdb
+from enumerator.ip_intel import fetch_domain_dns_waf_intel, inspect_ips_waf
 from enumerator.providers import PROVIDERS, EXTRA_PROVIDERS, DEFAULT_PROVIDER_ORDER, DEFAULT_PASSIVE_PROVIDERS, EXTRA_PROVIDER_ORDER, TOOL_ALIASES
 
 # Import Route Blueprints

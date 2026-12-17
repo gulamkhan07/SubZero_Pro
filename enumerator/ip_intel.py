@@ -615,6 +615,13 @@ CNAME_WAF_SIGNATURES: List[Tuple[str, str, str]] = [
     # Core42 / G42 Cloud (UAE Sovereign Cloud)
     ("Core42 Cloud (UAE)", "g42", "core42.ai"),
     ("Core42 Cloud (UAE)", "g42", "g42cloud.com"),
+
+    # Modern Edge / Enterprise WAFs
+    ("Tencent EdgeOne WAF", "edgeone", "edgeone.ai"),
+    ("Tencent EdgeOne WAF", "edgeone", "eo-dns.com"),
+    ("Tencent EdgeOne WAF", "edgeone", "cdnv1.com"),
+    ("Gcore CDN / WAF", "gcore", "gcorelabs.net"),
+    ("Gcore CDN / WAF", "gcore", "gcdn.co"),
 ]
 
 
@@ -648,6 +655,9 @@ _BADGE_KEYWORDS: List[Tuple[str, str]] = [
     ("helpag", "helpag"), ("etisalat", "helpag"), ("e&", "helpag"),
     ("ducloud", "ducloud"), ("du ", "ducloud"),
     ("g42", "g42"), ("core42", "g42"),
+    ("sigsci", "sigsci"), ("next-gen waf", "sigsci"),
+    ("edgeone", "edgeone"), ("gcore", "gcore"),
+    ("safeline", "safeline"), ("coraza", "coraza"), ("naxsi", "naxsi"),
 ]
 
 _SET_COOKIE_NAME_RE = re.compile(r"(?:^|[;,\n\r]\s*)([A-Za-z0-9_.-]+)=")
@@ -674,14 +684,60 @@ def _badge_type_for_provider(name: str) -> str:
     return "waf"
 
 
-def detect_waf_from_http(headers: Optional[Dict[str, str]] = None, body: str = "", status_code: int = 0) -> Optional[Dict[str, Any]]:
+_TLS_WAF_FINGERPRINTS: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
+    ("Cloudflare WAF", "cloudflare", ("cloudflare", "sni.cloudflaressl.com")),
+    ("Imperva WAF", "imperva", ("incapsula", "imperva")),
+    ("Akamai App & API Protector", "akamai", ("akamai", "akamaized.net", "edgekey.net", "edgesuite.net")),
+    ("Fastly CDN", "fastly", ("fastly.net", "fastly.com", "fastly, inc")),
+    ("Sucuri WAF", "sucuri", ("sucuri.net", "cloudproxy.sucuri")),
+    ("AWS WAF", "aws", ("cloudfront.net",)),
+    ("Microsoft Azure WAF", "azure", ("azurefd.net", "azureedge.net")),
+    ("Gcore CDN / WAF", "gcore", ("gcore.com", "gcorelabs.net", "gcdn.co")),
+    ("BunnyCDN", "bunny", ("b-cdn.net", "bunnycdn")),
+    ("DDoS-Guard", "ddosguard", ("ddos-guard",)),
+)
+
+
+def match_waf_from_tls(tls_info: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Detects CDN/WAF vendor hints from X.509 certificate Issuer, Subject, or SAN fields."""
+    if not isinstance(tls_info, dict):
+        return None
+    parts = [
+        str(tls_info.get("subject_cn") or ""),
+        str(tls_info.get("subject_org") or ""),
+        str(tls_info.get("issuer_cn") or ""),
+        str(tls_info.get("issuer_org") or ""),
+        " ".join(str(s) for s in (tls_info.get("sans") or [])[:25]),
+    ]
+    blob = " ".join(parts).lower()
+    if not blob.strip():
+        return None
+    for provider, badge, needles in _TLS_WAF_FINGERPRINTS:
+        for needle in needles:
+            if needle in blob:
+                return {
+                    "waf_provider": provider,
+                    "badge_type": badge,
+                    "evidence": f"TLS Certificate match ({needle})",
+                }
+    return None
+
+
+def detect_waf_from_http(
+    headers: Optional[Dict[str, str]] = None,
+    body: str = "",
+    status_code: int = 0,
+    tls_info: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
     """
     Detects WAF / Cloud Security platforms from HTTP response headers, Set-Cookie tokens,
-    status codes, and HTML challenge/block fingerprints (preserving multi-layer hits).
+    NEL/Report-To/Server-Timing leaks, TLS cert metadata, status codes, and challenge pages.
     """
     h = {k.lower(): str(v) for k, v in (headers or {}).items()}
     server = h.get('server', '').lower()
     via = h.get('via', '').lower()
+    nel_blob = f"{h.get('nel', '')} {h.get('report-to', '')}".lower()
+    timing_blob = h.get('server-timing', '').lower()
     body_lower = (body or '').lower()
     cookies = _extract_cookie_tokens(h)
     is_blocked = (status_code in (403, 406, 429, 503))
@@ -730,20 +786,33 @@ def detect_waf_from_http(headers: Optional[Dict[str, str]] = None, body: str = "
         ak_blocked = is_blocked or ak_block_body or 'access denied' in body_lower
         _add('Akamai App & API Protector', 'akamai', ev, blocked=ak_blocked, tier=0 if ak_block_body else 1)
 
-    # 2. Cloudflare WAF
-    cf_hdrs = 'cf-ray' in h or 'cloudflare' in server or 'cf-cache-status' in h or 'cf-mitigated' in h or 'cf-chl-bypass' in h
-    cf_cookies = any(c in ('__cf_bm', 'cf_clearance', '__cflb', 'cf_ob_info', 'cf_use_ob') for c in cookies)
+    # 2. Cloudflare WAF (including NEL/Report-To leaks, Turnstile, Waiting Room, Error 1003)
+    cf_hdrs = 'cf-ray' in h or 'cloudflare' in server or 'cf-cache-status' in h or 'cf-mitigated' in h or 'cf-chl-bypass' in h or 'cf-chl-out' in h
+    cf_nel_leak = 'cloudflare.com' in nel_blob or 'cloudflare' in timing_blob
+    cf_cookies = any(c in ('__cf_bm', 'cf_clearance', '__cflb', 'cf_ob_info', 'cf_use_ob', '__cfruid', '__cfwaitingroom') for c in cookies)
     cf_challenge_body = (
         'attention required! | cloudflare' in body_lower
         or 'cf-browser-verification' in body_lower
         or 'cloudflare ray id' in body_lower
         or '_cf_chl_opt' in body_lower
+        or '/cdn-cgi/challenge-platform/' in body_lower
         or 'challenges.cloudflare.com' in body_lower
+        or 'cf-turnstile' in body_lower
+        or ('direct ip access not allowed' in body_lower and 'cloudflare' in body_lower)
         or ('just a moment...' in body_lower and 'cloudflare' in body_lower)
     )
-    if cf_hdrs or cf_cookies or cf_challenge_body:
+    if cf_hdrs or cf_cookies or cf_challenge_body or cf_nel_leak:
         cf_mitigated = 'cf-mitigated' in h
-        ev = 'cf-mitigated header' if cf_mitigated else ('cf-ray / Server: cloudflare' if cf_hdrs else ('Cloudflare Bot/Clearance cookie' if cf_cookies else 'Cloudflare challenge page body'))
+        if cf_mitigated:
+            ev = 'cf-mitigated header'
+        elif cf_hdrs:
+            ev = 'cf-ray / Server: cloudflare'
+        elif cf_nel_leak and not cf_cookies and not cf_challenge_body:
+            ev = 'NEL/Report-To header leak (cloudflare.com)'
+        elif cf_cookies and not cf_challenge_body:
+            ev = 'Cloudflare Bot/Clearance cookie'
+        else:
+            ev = 'Cloudflare challenge/Error-1003 page body'
         cf_blocked = is_blocked or cf_mitigated or cf_challenge_body
         _add('Cloudflare WAF', 'cloudflare', ev, blocked=cf_blocked, tier=0 if (cf_mitigated or cf_challenge_body) else 1)
 
@@ -896,9 +965,42 @@ def detect_waf_from_http(headers: Optional[Dict[str, str]] = None, body: str = "
     if 'x-nf-request-id' in h or 'netlify' in server:
         _add('Netlify Edge', 'netlify', 'x-nf-request-id / Netlify Edge header', blocked=is_blocked, tier=2)
 
-    # 24. BunnyCDN
-    if ('cdn-requestid' in h and 'cdn-pullzone' in h) or 'bunnycdn' in server:
+    # 24. Bunny Shield WAF & BunnyCDN
+    if 'cdn-shield' in h or 'bunny-shield' in h or 'bunny shield' in body_lower:
+        _add('Bunny Shield WAF', 'bunny', 'Bunny Shield header / block page', blocked=is_blocked or 'bunny shield' in body_lower, tier=0 if is_blocked else 1)
+    if ('cdn-requestid' in h and 'cdn-pullzone' in h) or 'bunnycdn' in server or 'bunny' in timing_blob:
         _add('BunnyCDN', 'bunny', 'BunnyCDN header / Server', blocked=is_blocked, tier=2)
+
+    # 24b. Fastly Next-Gen WAF (Signal Sciences), Tencent EdgeOne, Gcore, SafeLine, Coraza, NAXSI
+    if 'x-sigsci-edgemodule' in h or 'x-sigsci-requestid' in h or 'sigsci' in server:
+        _add('Fastly Next-Gen WAF', 'sigsci', 'Signal Sciences (x-sigsci) header', blocked=is_blocked or status_code == 406, tier=0 if status_code in (403, 406) else 1)
+
+    if 'eo-log-uuid' in h or 'eo-pages' in h or 'x-eo-status' in h or 'edgeone' in server:
+        _add('Tencent EdgeOne WAF', 'edgeone', 'Tencent EdgeOne header / Server', blocked=is_blocked, tier=1)
+
+    if 'x-id-fe' in h or 'gcore' in h.get('x-cached-by', '').lower() or 'gcore' in server:
+        _add('Gcore CDN / WAF', 'gcore', 'Gcore CDN / WAF header or Server', blocked=is_blocked, tier=1)
+
+    if 'x-sl-waf' in h or 'sl-waf' in h or ('safeline' in body_lower and (is_blocked or 'chaitin' in body_lower)):
+        _add('SafeLine WAF', 'safeline', 'SafeLine (Chaitin) WAF signature', blocked=is_blocked or 'safeline' in body_lower, tier=0 if is_blocked else 1)
+
+    if any(k.startswith('x-coraza') for k in h) or 'coraza' in server or ('coraza waf' in body_lower and is_blocked):
+        _add('Coraza WAF', 'coraza', 'Coraza WAF header / block signature', blocked=is_blocked, tier=0)
+
+    if 'x-naxsi-sig' in h or 'blocked by naxsi' in body_lower or ('naxsi' in body_lower and is_blocked):
+        _add('NAXSI WAF', 'naxsi', 'NAXSI WAF signature', blocked=is_blocked or 'blocked by naxsi' in body_lower, tier=0)
+
+    # Secondary NEL/Report-To/Server-Timing passive leaks when primary headers were stripped
+    if 'akamai' in nel_blob or 'ak_p' in timing_blob:
+        _add('Akamai App & API Protector', 'akamai', 'NEL/Server-Timing Akamai leak', blocked=is_blocked, tier=1)
+    if 'fastly' in nel_blob or 'fastly' in timing_blob:
+        _add('Fastly CDN', 'fastly', 'NEL/Server-Timing Fastly leak', blocked=is_blocked, tier=2)
+    if 'cloudfront' in nel_blob or 'cloudfront' in timing_blob:
+        _add('AWS WAF', 'aws', 'NEL/Server-Timing CloudFront leak', blocked=is_blocked, tier=2)
+
+    tls_match = match_waf_from_tls(tls_info)
+    if tls_match:
+        _add(tls_match['waf_provider'], tls_match['badge_type'], tls_match['evidence'], blocked=False, tier=1)
 
     # 25. Regional & Enterprise Cloud WAFs (Alibaba, Tencent, Huawei, ArvanCloud, UAE/Global)
     if 'eagleeye-traceid' in h or 'ali-swift-global-savetime' in h or 's-w-a-f' in h or 'x-alicdn-da-status' in h or 'alicdn' in server or 'aliyun' in server:
@@ -1089,6 +1191,8 @@ def invalidate_cache() -> None:
     """Invalidates all cached IP and Geo lookup entries across ip_intel and intelligence database."""
     _match_ip_range.cache_clear()
     _geo_lookup.cache_clear()
+    with _TLS_CERT_LOCK:
+        _TLS_CERT_CACHE.clear()
     GLOBAL_DATABASE.invalidate_cache()
 
 
@@ -1184,3 +1288,718 @@ def classify_ips(ip_list: List[str], cname: str = "", live_asn: Optional[bool] =
     return GLOBAL_CORRELATION_ENGINE.classify_ips_multi(
         ip_list, cname_str=cname, get_geo_func=get_ip_geo, live_asn=live_asn
     )
+
+
+def _clean_ip_token(token: str) -> str:
+    """Strips URL schemes, brackets, ports (on IPv4), and whitespace from a candidate IP token."""
+    raw = (token or "").strip()
+    if not raw:
+        return ""
+    if "://" in raw:
+        raw = raw.split("://", 1)[1].split("/", 1)[0]
+    if raw.startswith("[") and "]" in raw:
+        raw = raw[1:].split("]", 1)[0]
+    elif raw.count(":") == 1 and "." in raw:
+        raw = raw.split(":", 1)[0]
+    return raw.strip()
+
+
+def parse_ip_inputs(raw_ips: Any) -> Tuple[List[str], List[str]]:
+    """Parses string or iterable IP inputs into deduplicated valid IPs and invalid tokens."""
+    if isinstance(raw_ips, str):
+        tokens = [t.strip() for t in re.split(r"[\r\n,\s]+", raw_ips) if t.strip()]
+    elif isinstance(raw_ips, (list, tuple, set)):
+        tokens = [str(t).strip() for t in raw_ips if str(t).strip()]
+    else:
+        return [], []
+
+    valid: List[str] = []
+    invalid: List[str] = []
+    seen = set()
+    for tok in tokens:
+        cand = _clean_ip_token(tok)
+        if not cand:
+            continue
+        try:
+            normalized = str(ipaddress.ip_address(cand))
+            if normalized not in seen:
+                seen.add(normalized)
+                valid.append(normalized)
+        except ValueError:
+            if tok not in invalid:
+                invalid.append(tok)
+    return valid, invalid
+
+
+def extract_tls_cert_from_response(resp: Any) -> Optional[Dict[str, Any]]:
+    """Extracts X.509 certificate metadata from an active streamed requests.Response with zero extra sockets."""
+    if resp is None:
+        return None
+    try:
+        from enumerator.tls_scraper import extract_cert_intel_from_der
+
+        raw = getattr(resp, "raw", None)
+        sock = getattr(getattr(raw, "_connection", None), "sock", None)
+        if sock is None:
+            sock = getattr(getattr(getattr(getattr(raw, "_fp", None), "fp", None), "raw", None), "_sock", None)
+        if sock is not None and hasattr(sock, "getpeercert"):
+            der = sock.getpeercert(binary_form=True)
+            if isinstance(der, (bytes, bytearray)) and der:
+                return extract_cert_intel_from_der(bytes(der))
+    except Exception:
+        pass
+    return None
+
+
+import threading
+
+_TLS_CERT_CACHE: Dict[Tuple[str, str], Dict[str, Any]] = {}
+_TLS_CERT_LOCK = threading.Lock()
+
+
+def _extract_ip_tls_sans(clean_ip: str, server_hostname: str = "", timeout: float = 2.5) -> List[str]:
+    """Extracts X.509 SAN hostnames directly from an IP over port 443 and caches full cert metadata."""
+    from enumerator.tls_scraper import inspect_host_tls_cert
+
+    clean_host = (server_hostname or "").strip().lower().rstrip(".")
+    cert = inspect_host_tls_cert(clean_ip, server_hostname=clean_host, port=443, timeout=timeout)
+    if isinstance(cert, dict):
+        with _TLS_CERT_LOCK:
+            if len(_TLS_CERT_CACHE) > 512:
+                _TLS_CERT_CACHE.clear()
+            _TLS_CERT_CACHE[(clean_ip, clean_host)] = dict(cert)
+    return list((cert or {}).get("sans") or [])[:25]
+
+
+_WAF_TRIGGER_CANARY_PARAMS: Dict[str, str] = {
+    "subzero_waf": "1' OR '1'='1",
+    "xss": "<script>subzero_waf_check</script>",
+}
+_WAF_GENERIC_BLOCK_RE = re.compile(
+    r"(?:access\s+denied|request\s+(?:was\s+)?blocked|forbidden|not\s+acceptable|"
+    r"security\s+(?:policy|incident|firewall)|web\s+application\s+firewall|"
+    r"blocked\s+by\s+(?:waf|security|firewall))",
+    re.IGNORECASE,
+)
+_NS_WAF_SUFFIXES: Tuple[Tuple[str, str], ...] = (
+    ("ns.cloudflare.com", "Cloudflare WAF"),
+    ("akam.net", "Akamai App & API Protector"),
+    ("akamaiedge.net", "Akamai App & API Protector"),
+    ("incapdns.net", "Imperva WAF"),
+    ("impervadns.net", "Imperva WAF"),
+    ("sucuridns.com", "Sucuri WAF"),
+    ("arvancdn.com", "ArvanCloud CDN"),
+    ("arvancloud.ir", "ArvanCloud CDN"),
+    ("azure-dns.", "Microsoft Azure WAF"),
+    ("awsdns-", "AWS Route53 / Edge"),
+    ("gcorelabs.net", "Gcore CDN / WAF"),
+    ("eo-dns.com", "Tencent EdgeOne WAF"),
+    ("ddos-guard.net", "DDoS-Guard"),
+)
+_KNOWN_MAIL_SAAS_SUFFIXES: Tuple[str, ...] = (
+    "google.com", "googlemail.com", "outlook.com", "protection.outlook.com",
+    "pphosted.com", "mimecast.com", "secureserver.net", "zoho.com",
+    "messagelabs.com", "amazonses.com", "sendgrid.net", "mailgun.org",
+    "yahoodns.net", "icloud.com", "fastmail.com", "barracudanetworks.com",
+)
+_SPF_IP_TOKEN_RE = re.compile(r"\bip([46]):([^\s\"']+)", re.IGNORECASE)
+
+
+def probe_waf_trigger_differential(
+    url: str,
+    headers: Optional[Dict[str, str]] = None,
+    baseline_status: int = 0,
+    baseline_body: str = "",
+    timeout: float = 3.0,
+    allow_redirects: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """
+    Sends a single harmless differential canary query to uncover inline/header-stripped WAFs
+    by comparing the response status/body against the baseline clean GET request.
+    """
+    import requests
+
+    resp = None
+    try:
+        resp = requests.get(
+            url,
+            params=_WAF_TRIGGER_CANARY_PARAMS,
+            headers=headers or {},
+            timeout=timeout,
+            verify=False,
+            allow_redirects=allow_redirects,
+            stream=True,
+        )
+        body = ""
+        try:
+            chunk = next(resp.iter_content(32768), b"")
+            body = chunk.decode("utf-8", errors="ignore")
+        except Exception:
+            body = (getattr(resp, "text", "") or "")[:32768]
+
+        resp_headers = dict(resp.headers) if getattr(resp, "headers", None) else {}
+        waf_match = detect_waf_from_http(resp_headers, body, resp.status_code)
+        if waf_match:
+            waf_match["evidence"] = f"Trigger Probe (HTTP {resp.status_code}): {waf_match.get('evidence', '')}".strip()
+            waf_match["trigger_status"] = resp.status_code
+            return waf_match
+
+        baseline_ok = (200 <= baseline_status < 400) or baseline_status == 404
+        trigger_blocked = resp.status_code in (403, 406, 429, 501)
+        body_block_new = bool(_WAF_GENERIC_BLOCK_RE.search(body)) and not bool(_WAF_GENERIC_BLOCK_RE.search(baseline_body or ""))
+        if (baseline_ok and trigger_blocked) or (trigger_blocked and body_block_new):
+            return {
+                "waf_provider": "Inline / Generic WAF",
+                "badge_type": "waf",
+                "evidence": f"Differential Trigger Block (HTTP {baseline_status} -> HTTP {resp.status_code})",
+                "is_blocked": True,
+                "layers": ["Inline / Generic WAF"],
+                "trigger_status": resp.status_code,
+            }
+    except Exception:
+        pass
+    finally:
+        if resp is not None:
+            try:
+                resp.close()
+            except Exception:
+                pass
+    return None
+
+
+def _probe_ip_http_and_tls(
+    clean_ip: str,
+    ip_version: int,
+    host_header: str = "",
+    timeout: float = 3.5,
+    waf_trigger: bool = False,
+) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any], List[str], Dict[str, Any]]:
+    """Actively probes HTTPS/HTTP on an IP to detect header/body/TLS WAFs and cert SANs."""
+    import requests
+    from enumerator.request_utils import random_user_agent
+
+    url_host = f"[{clean_ip}]" if ip_version == 6 else clean_ip
+    headers: Dict[str, str] = {
+        "User-Agent": random_user_agent(),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    clean_vhost = (host_header or "").strip().lower().rstrip(".")
+    if clean_vhost:
+        headers["Host"] = clean_vhost
+
+    tls_sans = _extract_ip_tls_sans(clean_ip, server_hostname=clean_vhost, timeout=min(timeout, 2.5))
+    with _TLS_CERT_LOCK:
+        tls_cert = dict(_TLS_CERT_CACHE.get((clean_ip, clean_vhost)) or {})
+    if not tls_cert and tls_sans:
+        tls_cert = {"sans": list(tls_sans)}
+
+    http_meta: Dict[str, Any] = {
+        "probed": True,
+        "reachable": False,
+        "status_code": 0,
+        "proto": "",
+        "server": "",
+        "title": "",
+        "waf_layers": [],
+        "waf_trigger_tested": False,
+        "trigger_status": 0,
+        "error": "",
+    }
+    waf_info: Optional[Dict[str, Any]] = None
+
+    for proto in ("https", "http"):
+        resp = None
+        target_url = f"{proto}://{url_host}"
+        try:
+            resp = requests.get(
+                target_url,
+                headers=headers,
+                timeout=timeout,
+                verify=False,
+                allow_redirects=False,
+                stream=True,
+            )
+            body = ""
+            try:
+                chunk = next(resp.iter_content(32768), b"")
+                body = chunk.decode("utf-8", errors="ignore")
+            except Exception:
+                body = (getattr(resp, "text", "") or "")[:32768]
+
+            resp_headers = dict(resp.headers) if getattr(resp, "headers", None) else {}
+            waf_info = detect_waf_from_http(resp_headers, body, resp.status_code, tls_info=tls_cert)
+            if waf_trigger and waf_info is None:
+                http_meta["waf_trigger_tested"] = True
+                trig_waf = probe_waf_trigger_differential(
+                    target_url,
+                    headers=headers,
+                    baseline_status=resp.status_code,
+                    baseline_body=body,
+                    timeout=timeout,
+                )
+                if trig_waf:
+                    http_meta["trigger_status"] = trig_waf.get("trigger_status", 0)
+                    waf_info = trig_waf
+
+            title_m = re.search(r"<title[^>]*>(.*?)</title>", body, re.IGNORECASE | re.DOTALL)
+            title_val = " ".join(title_m.group(1).split()).strip()[:90] if title_m else ""
+            srv_val = (resp_headers.get("Server") or resp_headers.get("server") or "").strip()[:60]
+            http_meta.update({
+                "reachable": True,
+                "status_code": resp.status_code,
+                "proto": proto,
+                "server": srv_val,
+                "title": title_val,
+                "waf_layers": waf_info.get("layers", []) if waf_info else [],
+                "error": "",
+            })
+            break
+        except Exception as exc:
+            http_meta["error"] = type(exc).__name__
+            continue
+        finally:
+            if resp is not None:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+
+    if waf_info is None and any(tls_cert.get(k) for k in ("issuer_cn", "issuer_org", "subject_cn", "subject_org", "sans")):
+        waf_info = detect_waf_from_http({}, "", 0, tls_info=tls_cert)
+        if waf_info:
+            http_meta["waf_layers"] = waf_info.get("layers", [])
+
+    return waf_info, http_meta, tls_sans, tls_cert
+
+
+def _build_ip_evidence_items(
+    cls_res,
+    http_probe: Dict[str, Any],
+    ptr_host: str,
+    shodan_hosts: List[str],
+    tls_cert: Optional[Dict[str, Any]] = None,
+    origin_ver: Optional[Dict[str, Any]] = None,
+) -> List[str]:
+    """Formats human-readable evidence tags from correlated CIDR, ASN, RDAP, TLS, HTTP, PTR, and Shodan signals."""
+    items: List[str] = []
+    ev = cls_res.evidence
+    if ev.http_headers_match or ev.http_body_match:
+        detail = ev.details.get("http_evidence") or cls_res.waf_provider
+        items.append(f"HTTP WAF Signature: {detail}")
+    if ev.cidr_match:
+        cidr_prov = ev.details.get("cidr_provider") or cls_res.network_provider
+        prov_meta = ev.details.get("provenance") or {}
+        cidr_str = prov_meta.get("cidr") if isinstance(prov_meta, dict) else ""
+        items.append(f"CIDR Range Match: {cidr_prov}" + (f" ({cidr_str})" if cidr_str else ""))
+    if cls_res.asn:
+        asn_desc = f"AS{cls_res.asn}" + (f" — {cls_res.asn_org}" if cls_res.asn_org else "")
+        items.append(f"ASN Ownership: {asn_desc}")
+    if cls_res.rdap_org:
+        items.append(f"RDAP Org: {cls_res.rdap_org}")
+    if isinstance(tls_cert, dict) and (tls_cert.get("issuer_org") or tls_cert.get("subject_cn")):
+        cert_desc = " / ".join(x for x in (tls_cert.get("subject_cn"), tls_cert.get("issuer_org") or tls_cert.get("issuer_cn")) if x)
+        if cert_desc:
+            items.append(f"TLS Cert: {cert_desc}")
+    if http_probe.get("reachable"):
+        srv = http_probe.get("server") or "None"
+        items.append(f"HTTP {http_probe['proto'].upper()} {http_probe['status_code']} (Server: {srv})")
+    if isinstance(origin_ver, dict) and origin_ver.get("evidence"):
+        prefix = "CONFIRMED WAF BYPASS" if origin_ver.get("is_confirmed_origin") else "Origin Probe"
+        items.append(f"{prefix}: {origin_ver['evidence']}")
+    if ptr_host:
+        items.append(f"Reverse PTR: {ptr_host}")
+    if shodan_hosts:
+        items.append(f"Shodan InternetDB: {', '.join(shodan_hosts[:3])}")
+    return items
+
+
+def inspect_ip_waf(
+    ip_str: str,
+    *,
+    active_probe: bool = True,
+    waf_trigger: bool = False,
+    verify_origin: bool = False,
+    host_header: str = "",
+    target_baseline: Optional[Dict[str, Any]] = None,
+    include_passive_enrich: bool = True,
+    live_asn: bool = True,
+    timeout: float = 3.5,
+) -> Dict[str, Any]:
+    """
+    Analyzes a single IPv4 or IPv6 address for WAF/CDN protection vs. Direct Origin status.
+    Default mode runs Active HTTP/TLS verification plus passive CIDR/ASN/RDAP/PTR/Shodan correlation;
+    set active_probe=False for 100% passive stealth (0 packets to target IP).
+    """
+    clean_ip = _clean_ip_token(ip_str)
+    try:
+        ip_obj = ipaddress.ip_address(clean_ip)
+    except ValueError:
+        return {
+            "ip": (ip_str or "").strip(),
+            "valid": False,
+            "verdict": "invalid",
+            "verdict_label": "Invalid IP Address",
+            "error": "Enter a valid IPv4 or IPv6 address.",
+        }
+
+    normalized_ip = str(ip_obj)
+    if (
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_reserved
+        or ip_obj.is_multicast
+    ):
+        return {
+            "ip": normalized_ip,
+            "version": ip_obj.version,
+            "valid": True,
+            "mode": "passive",
+            "verdict": "private",
+            "verdict_label": "🔒 Private / Reserved IP",
+            "waf_provider": "None (Private/Local)",
+            "network_provider": "Private / Reserved",
+            "service_provider": "Local Network",
+            "is_cdn": False,
+            "is_origin": False,
+            "is_confirmed_origin": False,
+            "waf_confirmed": False,
+            "badge_type": "unknown",
+            "confidence": "high",
+            "country_name": "Local / Private",
+            "country_code": "LOCAL",
+            "country_flag": "🔒",
+            "asn": None,
+            "asn_org": "",
+            "rdap_org": "",
+            "ptr_hostname": "",
+            "shodan_hostnames": [],
+            "tls_sans": [],
+            "tls_cert": {},
+            "http_probe": {"probed": False},
+            "origin_verification": None,
+            "evidence_items": ["RFC1918 / Loopback / Reserved non-routable range"],
+            "evidence": {},
+        }
+
+    effective_active = bool(active_probe or waf_trigger or verify_origin)
+    clean_vhost = (host_header or "").strip().lower().rstrip(".")
+    http_waf_info: Optional[Dict[str, Any]] = None
+    http_probe: Dict[str, Any] = {"probed": False}
+    tls_sans: List[str] = []
+    tls_cert: Dict[str, Any] = {}
+    if effective_active:
+        http_waf_info, http_probe, tls_sans, tls_cert = _probe_ip_http_and_tls(
+            normalized_ip,
+            ip_obj.version,
+            host_header=clean_vhost,
+            timeout=timeout,
+            waf_trigger=bool(waf_trigger),
+        )
+
+    cls_res = GLOBAL_CORRELATION_ENGINE.classify_single_ip(
+        normalized_ip,
+        http_waf_info=http_waf_info,
+        live_asn=live_asn,
+        live_rdap=bool(include_passive_enrich and live_asn),
+    )
+
+    origin_ver: Optional[Dict[str, Any]] = None
+    if verify_origin and clean_vhost and not cls_res.is_cdn:
+        try:
+            from enumerator.origin_verifier import get_target_baseline, verify_single_origin_ip
+
+            baseline = target_baseline if target_baseline is not None else get_target_baseline(clean_vhost, timeout=timeout)
+            origin_ver = verify_single_origin_ip(normalized_ip, clean_vhost, baseline=baseline, timeout=timeout)
+        except Exception:
+            origin_ver = None
+
+    geo_name, geo_code, geo_flag = _geo_lookup(normalized_ip)
+    if geo_name == "Global" and cls_res.country_code:
+        geo_name, geo_code, geo_flag = cls_res.country_name, cls_res.country_code, cls_res.country_flag
+
+    ptr_host = ""
+    shodan_hosts: List[str] = []
+    if include_passive_enrich:
+        try:
+            from enumerator.ptr_sweeper import lookup_ptr_single
+            ptr_host = lookup_ptr_single(normalized_ip, timeout=min(timeout, 2.0)) or ""
+        except Exception:
+            ptr_host = ""
+        try:
+            from enumerator.shodan_free import query_shodan_ip
+            raw_shodan = query_shodan_ip(normalized_ip, timeout=min(timeout, 3.0))
+            if isinstance(raw_shodan, list):
+                shodan_hosts = [h for h in raw_shodan if isinstance(h, str)][:15]
+        except Exception:
+            shodan_hosts = []
+
+    is_confirmed_origin = bool(origin_ver and origin_ver.get("is_confirmed_origin"))
+    if cls_res.is_cdn or cls_res.waf_confirmed:
+        verdict = "waf_cdn"
+        verdict_label = f"🛡️ {cls_res.waf_provider}"
+    elif is_confirmed_origin:
+        verdict = "origin_candidate"
+        verdict_label = f"🔥 CONFIRMED WAF BYPASS ({cls_res.waf_provider})"
+    elif cls_res.is_origin:
+        verdict = "origin_candidate"
+        verdict_label = f"🔥 Origin / Cloud ({cls_res.waf_provider})"
+    else:
+        verdict = "unknown"
+        verdict_label = "⚪ Unclassified / ISP / Hosting"
+
+    evidence_items = _build_ip_evidence_items(
+        cls_res, http_probe, ptr_host, shodan_hosts, tls_cert=tls_cert, origin_ver=origin_ver
+    )
+    return {
+        "ip": normalized_ip,
+        "version": ip_obj.version,
+        "valid": True,
+        "mode": "active" if effective_active else "passive",
+        "verdict": verdict,
+        "verdict_label": verdict_label,
+        "waf_provider": cls_res.waf_provider,
+        "network_provider": cls_res.network_provider,
+        "service_provider": cls_res.service_provider,
+        "is_cdn": cls_res.is_cdn,
+        "is_origin": bool(cls_res.is_origin or is_confirmed_origin),
+        "is_confirmed_origin": is_confirmed_origin,
+        "waf_confirmed": cls_res.waf_confirmed,
+        "badge_type": "origin" if is_confirmed_origin else cls_res.badge_type,
+        "label": cls_res.label,
+        "confidence": "high" if is_confirmed_origin else cls_res.confidence,
+        "country_name": geo_name,
+        "country_code": geo_code,
+        "country_flag": geo_flag,
+        "asn": cls_res.asn,
+        "asn_org": cls_res.asn_org,
+        "rdap_org": cls_res.rdap_org,
+        "ptr_hostname": ptr_host,
+        "shodan_hostnames": shodan_hosts,
+        "tls_sans": tls_sans,
+        "tls_cert": tls_cert,
+        "http_probe": http_probe,
+        "origin_verification": origin_ver,
+        "evidence_items": evidence_items,
+        "evidence": cls_res.evidence.to_dict(),
+    }
+
+
+def inspect_ips_waf(
+    ips_input: Any,
+    *,
+    active_probe: bool = True,
+    waf_trigger: bool = False,
+    verify_origin: bool = False,
+    host_header: str = "",
+    include_passive_enrich: bool = True,
+    live_asn: bool = True,
+    max_workers: Optional[int] = None,
+    timeout: float = 3.5,
+    max_items: int = 100,
+) -> Dict[str, Any]:
+    """Concurrently inspects one or more IPs for WAF/CDN vs. Direct Origin intelligence."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    valid_ips, invalid_ips = parse_ip_inputs(ips_input)
+    bounded_ips = valid_ips[:max_items]
+    effective_active = bool(active_probe or waf_trigger or verify_origin)
+    if not bounded_ips:
+        return {
+            "total_checked": 0,
+            "waf_count": 0,
+            "origin_count": 0,
+            "confirmed_origin_count": 0,
+            "unknown_count": 0,
+            "private_count": 0,
+            "mode": "active" if effective_active else "passive",
+            "invalid_ips": invalid_ips,
+            "results": [],
+        }
+
+    clean_vhost = (host_header or "").strip().lower().rstrip(".")
+    shared_baseline: Optional[Dict[str, Any]] = None
+    if verify_origin and clean_vhost:
+        try:
+            from enumerator.origin_verifier import get_target_baseline
+            shared_baseline = get_target_baseline(clean_vhost, timeout=timeout)
+        except Exception:
+            shared_baseline = None
+
+    default_workers = 4 if effective_active else 10
+    workers = max(1, min(int(max_workers or default_workers), len(bounded_ips)))
+    ordered_results: List[Optional[Dict[str, Any]]] = [None] * len(bounded_ips)
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        future_map = {
+            pool.submit(
+                inspect_ip_waf,
+                ip_val,
+                active_probe=effective_active,
+                waf_trigger=bool(waf_trigger),
+                verify_origin=bool(verify_origin),
+                host_header=clean_vhost,
+                target_baseline=shared_baseline,
+                include_passive_enrich=include_passive_enrich,
+                live_asn=live_asn,
+                timeout=timeout,
+            ): idx
+            for idx, ip_val in enumerate(bounded_ips)
+        }
+        for fut, idx in future_map.items():
+            ordered_results[idx] = fut.result()
+
+    results = [r for r in ordered_results if r is not None]
+    return {
+        "total_checked": len(results),
+        "waf_count": sum(1 for r in results if r.get("verdict") == "waf_cdn"),
+        "origin_count": sum(1 for r in results if r.get("verdict") == "origin_candidate"),
+        "confirmed_origin_count": sum(1 for r in results if r.get("is_confirmed_origin")),
+        "unknown_count": sum(1 for r in results if r.get("verdict") == "unknown"),
+        "private_count": sum(1 for r in results if r.get("verdict") == "private"),
+        "mode": "active" if effective_active else "passive",
+        "invalid_ips": invalid_ips,
+        "results": results,
+    }
+
+
+def _extract_spf_candidate_ips(spf_text: str) -> List[str]:
+    """Extracts specific host/small-CIDR IP addresses from SPF TXT directives (ignores broad carrier blocks)."""
+    candidates: List[str] = []
+    for ver, raw_tok in _SPF_IP_TOKEN_RE.findall(spf_text or ""):
+        token = raw_tok.strip()
+        try:
+            if "/" in token:
+                net = ipaddress.ip_network(token, strict=False)
+                min_prefix = 29 if net.version == 4 else 124
+                if net.prefixlen < min_prefix:
+                    continue
+                ip_obj = net.network_address
+            else:
+                ip_obj = ipaddress.ip_address(token)
+            if ip_obj.is_global and str(ip_obj) not in candidates:
+                candidates.append(str(ip_obj))
+        except ValueError:
+            continue
+    return candidates[:10]
+
+
+def analyze_domain_dns_waf_signals(
+    apex_records: List[Dict[str, Any]],
+    *,
+    domain: str = "",
+    resolve_mx: bool = True,
+    live_asn: bool = True,
+    specific_resolver: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Passively inspects domain NS, SPF (TXT), and MX records for DNS-proxy WAF indicators
+    and potential non-WAF Origin IP leaks (zero packets sent to target web servers).
+    """
+    clean_domain = (domain or "").strip().lower().rstrip(".")
+    nameservers: List[str] = []
+    ns_waf_providers: List[str] = []
+    spf_records: List[str] = []
+    mx_hosts: List[str] = []
+    candidate_sources: List[Tuple[str, str]] = []  # (ip, source_label)
+
+    for rec in apex_records or []:
+        rtype = str(rec.get("type") or "").upper()
+        val = str(rec.get("value") or "").strip()
+        if not val:
+            continue
+        if rtype == "NS":
+            ns_host = val.lower().rstrip(".")
+            if ns_host not in nameservers:
+                nameservers.append(ns_host)
+            for suffix, prov_name in _NS_WAF_SUFFIXES:
+                if suffix in ns_host and prov_name not in ns_waf_providers:
+                    ns_waf_providers.append(prov_name)
+        elif rtype == "TXT" and "v=spf1" in val.lower():
+            spf_records.append(val)
+            for spf_ip in _extract_spf_candidate_ips(val):
+                candidate_sources.append((spf_ip, "SPF ip4/ip6"))
+        elif rtype == "MX":
+            mx_host = val.lower().rstrip(".")
+            if mx_host and mx_host not in mx_hosts:
+                mx_hosts.append(mx_host)
+
+    if resolve_mx and mx_hosts:
+        try:
+            from enumerator.dns_resolver import check_domain_multi_resolver
+
+            for mx_host in mx_hosts[:5]:
+                is_saas_mail = any(mx_host == suf or mx_host.endswith(f".{suf}") for suf in _KNOWN_MAIL_SAAS_SUFFIXES)
+                if is_saas_mail:
+                    continue
+                dns_res = check_domain_multi_resolver(mx_host, specific_resolver=specific_resolver)
+                for mx_ip in (dns_res.get("ips") or [])[:2]:
+                    candidate_sources.append((mx_ip, f"MX ({mx_host})"))
+        except Exception:
+            pass
+
+    seen_ips = set()
+    origin_leak_candidates: List[Dict[str, Any]] = []
+    for cand_ip, src_label in candidate_sources:
+        if cand_ip in seen_ips:
+            continue
+        seen_ips.add(cand_ip)
+        try:
+            if not ipaddress.ip_address(cand_ip).is_global:
+                continue
+        except ValueError:
+            continue
+        cls_res = GLOBAL_CORRELATION_ENGINE.classify_single_ip(cand_ip, live_asn=live_asn)
+        if not cls_res.is_cdn:
+            origin_leak_candidates.append({
+                "ip": cand_ip,
+                "source": src_label,
+                "provider": cls_res.waf_provider,
+                "is_origin": cls_res.is_origin,
+                "confidence": cls_res.confidence,
+                "asn": cls_res.asn,
+                "asn_org": cls_res.asn_org,
+                "country_name": cls_res.country_name,
+                "country_flag": cls_res.country_flag,
+            })
+
+    evidence_items: List[str] = []
+    if ns_waf_providers:
+        evidence_items.append(f"Authoritative NS confirms DNS-proxy/WAF: {', '.join(ns_waf_providers)}")
+    if origin_leak_candidates:
+        preview = ", ".join(f"{c['ip']} [{c['source']}]" for c in origin_leak_candidates[:3])
+        evidence_items.append(f"Potential non-WAF Origin IP(s) in SPF/MX: {preview}")
+
+    return {
+        "domain": clean_domain,
+        "nameservers": nameservers,
+        "ns_waf_providers": ns_waf_providers,
+        "spf_records": spf_records,
+        "mx_hosts": mx_hosts,
+        "origin_leak_candidates": origin_leak_candidates,
+        "evidence_items": evidence_items,
+    }
+
+
+def fetch_domain_dns_waf_intel(
+    domain: str,
+    *,
+    timeout: float = 3.0,
+    specific_resolver: Optional[str] = None,
+    live_asn: bool = True,
+) -> Dict[str, Any]:
+    """Queries apex NS/MX/SPF DNS records and returns passive WAF & origin-leak signals."""
+    from enumerator.shodan_exporter import fetch_domain_apex_records
+
+    clean_domain = (domain or "").strip().lower().rstrip(".")
+    records = fetch_domain_apex_records(clean_domain, timeout=timeout, specific_resolver=specific_resolver)
+    report = analyze_domain_dns_waf_signals(
+        records,
+        domain=clean_domain,
+        resolve_mx=True,
+        live_asn=live_asn,
+        specific_resolver=specific_resolver,
+    )
+    report["record_count"] = len(records)
+    return report

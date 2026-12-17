@@ -264,6 +264,21 @@ def _run_scan(job_id: str, selected: List[str]) -> None:
                         found_by.setdefault(h, set()).add('dns-apex')
                     counts['dns-apex'] = len(apex_subs)
                     _add_log(job, f"[DNS-INTEL] Extracted {len(apex_subs)} subdomain(s) passively from MX/NS/SOA/TXT records.")
+
+                try:
+                    from enumerator.ip_intel import analyze_domain_dns_waf_signals
+                    dns_waf = analyze_domain_dns_waf_signals(
+                        apex_records,
+                        domain=main_target,
+                        resolve_mx=True,
+                        live_asn=True,
+                        specific_resolver=selected_res,
+                    )
+                    job['dns_waf_intel'] = dns_waf
+                    for ev_item in dns_waf.get('evidence_items', []):
+                        _add_log(job, f"[DNS-WAF-INTEL] {ev_item}")
+                except Exception:
+                    pass
         except Exception as exc:
             _add_log(job, f"[!] Apex DNS harvest notice: {exc}")
 

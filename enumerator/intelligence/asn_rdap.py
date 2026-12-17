@@ -29,6 +29,7 @@ _NON_ROUTABLE_SPECIAL_NETS = (
 
 _ASN_ORG_PROVIDER_HINTS: Tuple[Tuple[str, str], ...] = (
     ("cloudflarenet", "Cloudflare WAF"),
+    ("cloudflare", "Cloudflare WAF"),
     ("akamai", "Akamai App & API Protector"),
     ("incapsula", "Imperva WAF"),
     ("imperva", "Imperva WAF"),
@@ -38,7 +39,47 @@ _ASN_ORG_PROVIDER_HINTS: Tuple[Tuple[str, str], ...] = (
     ("edgecast", "Edgio WAF"),
     ("stackpath", "StackPath WAF"),
     ("highwinds", "StackPath WAF"),
+    ("gcore", "Gcore CDN / WAF"),
 )
+
+
+def _extract_rdap_org(data: Any) -> str:
+    """Extracts human-readable registrant organization and netname from an RDAP IP JSON payload."""
+    if not isinstance(data, dict):
+        return ""
+    net_name = str(data.get("name") or "").strip()
+    handle = str(data.get("handle") or "").strip()
+
+    preferred_orgs: List[str] = []
+    other_orgs: List[str] = []
+
+    def _walk_entities(entities: Any, depth: int = 0) -> None:
+        if depth > 2 or not isinstance(entities, list):
+            return
+        for ent in entities:
+            if not isinstance(ent, dict):
+                continue
+            roles = {str(r).lower() for r in (ent.get("roles") or [])}
+            is_pref = bool(roles & {"registrant", "administrative", "owner"})
+            vcard = ent.get("vcardArray")
+            if isinstance(vcard, list) and len(vcard) >= 2 and isinstance(vcard[1], list):
+                for prop in vcard[1]:
+                    if isinstance(prop, list) and len(prop) >= 4 and str(prop[0]).lower() in ("fn", "org"):
+                        val = prop[3]
+                        if isinstance(val, list):
+                            val = " ".join(str(x) for x in val if x)
+                        text = str(val or "").strip()
+                        if text and "@" not in text:
+                            target_list = preferred_orgs if is_pref else other_orgs
+                            if text not in target_list:
+                                target_list.append(text)
+            _walk_entities(ent.get("entities"), depth + 1)
+
+    _walk_entities(data.get("entities"))
+    org_name = (preferred_orgs or other_orgs or [""])[0]
+    if org_name and net_name and net_name.lower() not in org_name.lower():
+        return f"{org_name} ({net_name})"
+    return org_name or net_name or handle
 
 
 def _build_asn_provider_map() -> Dict[int, List[str]]:
@@ -102,6 +143,32 @@ def country_info_from_code(code: str) -> Tuple[str, str, str]:
     return (name, cc, flag)
 
 
+_PUBLIC_CYMRU_NAMESERVERS: Tuple[str, ...] = ("1.1.1.1", "8.8.8.8", "8.8.4.4", "9.9.9.9")
+
+
+def _prioritize_cymru_nameservers(nameservers: List[Any]) -> List[Any]:
+    """Places public anycast resolvers ahead of local/private resolvers for Team Cymru TXT queries."""
+    public_ns: List[Any] = []
+    private_or_other: List[Any] = []
+    for ns in nameservers:
+        if not isinstance(ns, str):
+            private_or_other.append(ns)
+            continue
+        try:
+            if ipaddress.ip_address(ns).is_global:
+                public_ns.append(ns)
+            else:
+                private_or_other.append(ns)
+        except ValueError:
+            private_or_other.append(ns)
+
+    ordered: List[Any] = []
+    for candidate in [*public_ns, *_PUBLIC_CYMRU_NAMESERVERS, *private_or_other]:
+        if candidate not in ordered:
+            ordered.append(candidate)
+    return ordered
+
+
 def _extract_txt_record(rdata: Any) -> str:
     strings = getattr(rdata, "strings", None)
     if strings:
@@ -121,11 +188,12 @@ class AsnRdapService:
         self._lock = threading.Lock()
         self._memory_cache: Dict[str, Dict[str, Any]] = {}
         self._live_queried: set = set()
+        self._rdap_queried: set = set()
         self._asn_org_cache: Dict[int, str] = {}
 
-    def get_providers_for_asn(self, asn: int, asn_org: str = "") -> List[str]:
+    def get_providers_for_asn(self, asn: Optional[int], asn_org: str = "") -> List[str]:
         """Returns verified providers associated with an Autonomous System Number (plus org hint fallback)."""
-        providers = list(ASN_TO_PROVIDERS.get(asn, []))
+        providers = list(ASN_TO_PROVIDERS.get(asn, [])) if asn else []
         if not providers and asn_org:
             org_lower = asn_org.lower()
             for needle, provider_name in _ASN_ORG_PROVIDER_HINTS:
@@ -137,9 +205,13 @@ class AsnRdapService:
     def _query_cymru_asn(self, ip_obj: ipaddress._BaseAddress) -> Tuple[Optional[int], str, str]:
         """Performs fast zero-key Team Cymru DNS TXT lookup for ASN, AS organization, and ISO country code."""
         resolver = dns.resolver.Resolver(configure=True)
+        ns_list = getattr(resolver, "nameservers", None)
+        if isinstance(ns_list, list) and ns_list:
+            # Local/VPN resolvers (e.g. 10.x.x.x) frequently stall TXT lookups; try public resolvers first.
+            resolver.nameservers = _prioritize_cymru_nameservers(ns_list)
         timeout = min(float(self.config.request_timeout), 1.5)
         resolver.timeout = timeout
-        resolver.lifetime = timeout
+        resolver.lifetime = max(timeout, 2.5)
 
         qname = _cymru_origin_qname(ip_obj)
         asn: Optional[int] = None
@@ -184,7 +256,34 @@ class AsnRdapService:
             self._asn_org_cache[asn] = asn_org
         return asn, asn_org, country_code
 
-    def lookup_ip_intel(self, ip_str: str, allow_network: Optional[bool] = None) -> Dict[str, Any]:
+    def _query_rdap_ip(self, clean_ip: str) -> str:
+        """Queries public bootstrap RDAP (rdap.org -> RIR) for IP allocation organization metadata."""
+        rdap_timeout = min(float(self.config.request_timeout), 2.5)
+        for url in (
+            f"https://rdap.org/ip/{clean_ip}",
+            f"https://rdap.arin.net/registry/ip/{clean_ip}",
+        ):
+            try:
+                resp = self.session.get(
+                    url,
+                    timeout=rdap_timeout,
+                    headers={"Accept": "application/rdap+json, application/json"},
+                    allow_redirects=True,
+                )
+                if resp.status_code == 200:
+                    org = _extract_rdap_org(resp.json())
+                    if org:
+                        return org
+            except Exception:
+                continue
+        return ""
+
+    def lookup_ip_intel(
+        self,
+        ip_str: str,
+        allow_network: Optional[bool] = None,
+        allow_rdap: Optional[bool] = None,
+    ) -> Dict[str, Any]:
         """
         Enriches an IP with ASN, country code, and RDAP data using thread-safe caching and graceful fallback.
         Uses zero-key Team Cymru DNS-to-ASN TXT resolution when live network lookups are enabled.
@@ -194,14 +293,19 @@ class AsnRdapService:
             return {"asn": None, "asn_org": "", "country_code": "", "rdap_org": "", "asn_providers": [], "status": "unavailable"}
 
         run_live = self.config.enable_live_updates if allow_network is None else bool(allow_network)
+        run_rdap = (self.config.enable_live_updates if allow_rdap is None else (bool(allow_rdap) and run_live))
 
         with self._lock:
             cached = self._memory_cache.get(clean_ip)
             already_live = clean_ip in self._live_queried
-        if cached is not None and (not run_live or cached.get("status") == "enriched" or already_live):
-            return dict(cached)
+            already_rdap = clean_ip in self._rdap_queried
+        if cached is not None:
+            asn_satisfied = (not run_live or cached.get("status") == "enriched" or already_live)
+            rdap_satisfied = (not run_rdap or bool(cached.get("rdap_org")) or already_rdap)
+            if asn_satisfied and rdap_satisfied:
+                return dict(cached)
 
-        result: Dict[str, Any] = {
+        result: Dict[str, Any] = dict(cached) if cached is not None else {
             "asn": None,
             "asn_org": "",
             "country_code": "",
@@ -215,10 +319,10 @@ class AsnRdapService:
                 self._memory_cache[clean_ip] = result
             return dict(result)
 
-        ip_obj = _parse_public_routable_ip(clean_ip) if run_live else None
+        ip_obj = _parse_public_routable_ip(clean_ip) if (run_live or run_rdap) else None
 
         # 1. Zero-key Team Cymru DNS-to-ASN lookup (~30ms)
-        if self.config.enable_asn_enrichment and run_live and ip_obj is not None:
+        if self.config.enable_asn_enrichment and run_live and ip_obj is not None and not already_live:
             asn, asn_org, country_code = self._query_cymru_asn(ip_obj)
             if asn:
                 result["asn"] = asn
@@ -227,30 +331,21 @@ class AsnRdapService:
                 result["asn_providers"] = self.get_providers_for_asn(asn, asn_org)
                 result["status"] = "enriched"
 
-        # 2. Optional online RDAP lookup with fast timeout (when global live updates enabled)
-        if self.config.enable_rdap_enrichment and self.config.enable_live_updates and ip_obj is not None:
-            try:
-                rdap_url = f"https://rdap.arin.net/registry/ip/{clean_ip}"
-                resp = self.session.get(
-                    rdap_url,
-                    timeout=self.config.request_timeout,
-                    headers={"Accept": "application/rdap+json, application/json"},
-                    verify=False,
-                )
-                if resp.status_code == 200:
-                    data = resp.json()
-                    name = data.get("name", "")
-                    handle = data.get("handle", "")
-                    org = name or handle or ""
-                    result["rdap_org"] = org
-                    result["status"] = "enriched"
-            except Exception:
-                pass
+        # 2. Optional online RDAP lookup (triggered via global live updates or explicit allow_rdap=True)
+        if self.config.enable_rdap_enrichment and run_rdap and ip_obj is not None and not already_rdap:
+            rdap_org = self._query_rdap_ip(clean_ip)
+            if rdap_org:
+                result["rdap_org"] = rdap_org
+                if not result.get("asn_providers"):
+                    result["asn_providers"] = self.get_providers_for_asn(result.get("asn"), rdap_org)
+                result["status"] = "enriched"
 
         with self._lock:
             self._memory_cache[clean_ip] = result
             if run_live:
                 self._live_queried.add(clean_ip)
+            if run_rdap:
+                self._rdap_queried.add(clean_ip)
         return dict(result)
 
     def detect_asn_cidr_conflict(

@@ -114,6 +114,7 @@ def _job_view(job: Dict[str, Any], include_results: bool = True, since: int = 0)
         'total_logs': job.get('total_log_count', next_since),
         'wildcard_dns': job.get('wildcard_dns'),
         'axfr_audit': job.get('axfr_audit'),
+        'dns_waf_intel': job.get('dns_waf_intel'),
     }
     if include_results and job.get('status') == 'completed':
         data['results'] = job.get('results', [])
