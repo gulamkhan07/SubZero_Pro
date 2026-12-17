@@ -622,6 +622,17 @@ CNAME_WAF_SIGNATURES: List[Tuple[str, str, str]] = [
     ("Tencent EdgeOne WAF", "edgeone", "cdnv1.com"),
     ("Gcore CDN / WAF", "gcore", "gcorelabs.net"),
     ("Gcore CDN / WAF", "gcore", "gcdn.co"),
+    ("QUIC.cloud CDN / WAF", "quiccloud", "quicns.com"),
+    ("QUIC.cloud CDN / WAF", "quiccloud", "quic.cloud"),
+    ("CDN77", "cdn77", "cdn77.org"),
+    ("CDN77", "cdn77", "cdn77.net"),
+    ("CacheFly CDN", "cachefly", "cachefly.net"),
+    ("KeyCDN", "keycdn", "kxcdn.com"),
+    ("Fly.io Edge", "fly", "fly.dev"),
+    ("Fly.io Edge", "fly", "edgeapp.net"),
+    ("Render Edge", "render", "onrender.com"),
+    ("Railway Edge", "railway", "up.railway.app"),
+    ("Railway Edge", "railway", "railway.app"),
 ]
 
 
@@ -658,6 +669,10 @@ _BADGE_KEYWORDS: List[Tuple[str, str]] = [
     ("sigsci", "sigsci"), ("next-gen waf", "sigsci"),
     ("edgeone", "edgeone"), ("gcore", "gcore"),
     ("safeline", "safeline"), ("coraza", "coraza"), ("naxsi", "naxsi"),
+    ("quic", "quiccloud"), ("cdn77", "cdn77"), ("cachefly", "cachefly"),
+    ("keycdn", "keycdn"), ("qrator", "qrator"), ("stormwall", "stormwall"),
+    ("nsfocus", "nsfocus"), ("sangfor", "sangfor"),
+    ("fly.io", "fly"), ("render", "render"), ("railway", "railway"),
 ]
 
 _SET_COOKIE_NAME_RE = re.compile(r"(?:^|[;,\n\r]\s*)([A-Za-z0-9_.-]+)=")
@@ -695,6 +710,13 @@ _TLS_WAF_FINGERPRINTS: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
     ("Gcore CDN / WAF", "gcore", ("gcore.com", "gcorelabs.net", "gcdn.co")),
     ("BunnyCDN", "bunny", ("b-cdn.net", "bunnycdn")),
     ("DDoS-Guard", "ddosguard", ("ddos-guard",)),
+    ("QUIC.cloud CDN / WAF", "quiccloud", ("quic.cloud", "quicns.com")),
+    ("CDN77", "cdn77", ("cdn77.org", "cdn77.net")),
+    ("KeyCDN", "keycdn", ("kxcdn.com",)),
+    ("CacheFly CDN", "cachefly", ("cachefly.net",)),
+    ("Qrator WAF / DDoS", "qrator", ("qrator",)),
+    ("StormWall WAF / DDoS", "stormwall", ("stormwall",)),
+    ("Fly.io Edge", "fly", ("fly.dev", "edgeapp.net")),
 )
 
 
@@ -864,7 +886,12 @@ def detect_waf_from_http(
         c.startswith('bigipserver') or c.startswith('f5avr') or c == 'f5_cspm' or bool(_F5_TS_COOKIE_RE.match(c))
         for c in cookies
     )
-    f5_body = 'the requested url was rejected' in body_lower and ('support id' in body_lower or is_blocked)
+    f5_body = (
+        'the requested url was rejected' in body_lower
+        and ('support id' in body_lower or is_blocked)
+        and 'nginx app protect' not in body_lower
+        and not ('nginx' in server and not f5_hdrs and not f5_cookies)
+    )
     if f5_hdrs or f5_cookies or f5_body:
         ev = 'F5 / BigIP header' if f5_hdrs else ('F5 BIG-IP / ASM Set-Cookie' if f5_cookies else 'F5 BIG-IP ASM block page')
         _add('F5 Distributed Cloud WAF', 'f5', ev, blocked=is_blocked or 'the requested url was rejected' in body_lower, tier=0 if f5_body else 1)
@@ -989,6 +1016,43 @@ def detect_waf_from_http(
 
     if 'x-naxsi-sig' in h or 'blocked by naxsi' in body_lower or ('naxsi' in body_lower and is_blocked):
         _add('NAXSI WAF', 'naxsi', 'NAXSI WAF signature', blocked=is_blocked or 'blocked by naxsi' in body_lower, tier=0)
+
+    # 24c. Global CDNs, Scrubbing WAFs & Modern PaaS Edges
+    if 'x-qc-pop' in h or 'x-qc-cache' in h or 'quic.cloud' in via or 'quic-cloud' in server:
+        _add('QUIC.cloud CDN / WAF', 'quiccloud', 'QUIC.cloud header / POP signature', blocked=is_blocked, tier=1)
+
+    if 'x-77-cache' in h or 'x-77-pop' in h or 'x-77-age' in h or 'cdn77' in server or 'cdn77' in via:
+        _add('CDN77', 'cdn77', 'CDN77 header / Server', blocked=is_blocked, tier=2)
+
+    if ('x-cf1' in h and 'x-cf2' in h) or 'cachefly' in server or 'cachefly' in via:
+        _add('CacheFly CDN', 'cachefly', 'CacheFly header / Server', blocked=is_blocked, tier=2)
+
+    if 'keycdn' in server or 'kxcdn' in via or ('x-edge-location' in h and 'x-cache' in h):
+        _add('KeyCDN', 'keycdn', 'KeyCDN header / Server', blocked=is_blocked, tier=2)
+
+    if 'qrator' in server or 'x-qrator-request-id' in h or 'x-qrator-ip-source' in h:
+        _add('Qrator WAF / DDoS', 'qrator', 'Qrator header / Server', blocked=is_blocked, tier=1)
+
+    if 'stormwall' in server or 'x-stormwall' in h or ('stormwall' in body_lower and is_blocked):
+        _add('StormWall WAF / DDoS', 'stormwall', 'StormWall header / Server', blocked=is_blocked, tier=0 if is_blocked else 1)
+
+    if 'nsfocus' in server or any('nsfocus' in k for k in h) or ('nsfocus' in body_lower and is_blocked):
+        _add('NSFOCUS WAF', 'nsfocus', 'NSFOCUS WAF signature', blocked=is_blocked, tier=0)
+
+    if any('sangfor' in k for k in h) or 'sangfor' in server or ('sangfor' in body_lower and is_blocked):
+        _add('Sangfor WAF', 'sangfor', 'Sangfor WAF / NGAF signature', blocked=is_blocked, tier=0)
+
+    if any(k.startswith('x-nap-') for k in h) or 'nginx app protect' in body_lower or ('the requested url was rejected' in body_lower and 'nginx' in server and 'bigip' not in h):
+        _add('NGINX App Protect WAF', 'f5', 'NGINX App Protect WAF signature', blocked=is_blocked or 'rejected' in body_lower, tier=0)
+
+    if 'fly-request-id' in h or 'fly.io' in via or server.startswith('fly/'):
+        _add('Fly.io Edge', 'fly', 'Fly.io Edge fly-request-id / Via', blocked=is_blocked, tier=2)
+
+    if 'x-render-origin-server' in h:
+        _add('Render Edge', 'render', 'Render x-render-origin-server header', blocked=is_blocked, tier=2)
+
+    if 'x-railway-edge' in h or 'railway' in server:
+        _add('Railway Edge', 'railway', 'Railway Edge header / Server', blocked=is_blocked, tier=2)
 
     # Secondary NEL/Report-To/Server-Timing passive leaks when primary headers were stripped
     if 'akamai' in nel_blob or 'ak_p' in timing_blob:

@@ -13,6 +13,7 @@ from enumerator.intelligence.config import IntelligenceConfig
 from enumerator.intelligence.registry import PROVIDER_REGISTRY
 from enumerator.ip_intel import (
     analyze_domain_dns_waf_signals,
+    classify_cname,
     detect_waf_from_http,
     inspect_ip_waf,
     inspect_ips_waf,
@@ -244,6 +245,64 @@ class TestWafUpgrades(unittest.TestCase):
             self.assertTrue(mock_cli_ip.call_args.kwargs["waf_trigger"])
             self.assertTrue(mock_cli_ip.call_args.kwargs["verify_origin"])
             self.assertTrue(mock_cli_ip.call_args.kwargs["active_probe"])
+
+    def test_indian_regional_clouds_global_vps_and_cdn_waf_expansion(self):
+        expected_asn_map = {
+            140641: "Yotta Cloud (India)",
+            18229: "CtrlS / Cloud4C (India)",
+            132420: "E2E Networks Cloud (India)",
+            45815: "ESDS eNlight Cloud (India)",
+            9583: "Sify Cloud / Technologies (India)",
+            4758: "NIC MeghRaj / Govt Cloud (India)",
+            36351: "IBM Cloud / SoftLayer",
+            8560: "IONOS (1&1)",
+            60781: "Leaseweb",
+            47583: "Hostinger",
+            202053: "UpCloud",
+            19994: "Rackspace Cloud",
+            60068: "CDN77",
+            30081: "CacheFly CDN",
+            197068: "Qrator WAF / DDoS",
+            59796: "StormWall WAF / DDoS",
+            40509: "Fly.io Edge",
+        }
+        svc = AsnRdapService(config=IntelligenceConfig())
+        for asn_num, prov_name in expected_asn_map.items():
+            self.assertIn(prov_name, PROVIDER_REGISTRY)
+            self.assertIn(prov_name, svc.get_providers_for_asn(asn_num))
+
+        http_cases = [
+            ({"x-qc-pop": "lhr-uk", "x-qc-cache": "hit"}, "", 200, "QUIC.cloud CDN / WAF"),
+            ({"x-77-cache": "HIT", "server": "CDN77-Turbo"}, "", 200, "CDN77"),
+            ({"x-cf1": "a", "x-cf2": "b"}, "", 200, "CacheFly CDN"),
+            ({"x-edge-location": "defr", "x-cache": "HIT"}, "", 200, "KeyCDN"),
+            ({"server": "QRATOR", "x-qrator-request-id": "q-1"}, "", 403, "Qrator WAF / DDoS"),
+            ({"server": "StormWall", "x-stormwall": "block"}, "", 403, "StormWall WAF / DDoS"),
+            ({"server": "nsfocus"}, "Blocked by NSFOCUS", 403, "NSFOCUS WAF"),
+            ({"x-sangfor-id": "1"}, "Blocked by Sangfor", 403, "Sangfor WAF"),
+            ({"server": "nginx"}, "The requested URL was rejected. Support ID: 123 (NGINX App Protect)", 403, "NGINX App Protect WAF"),
+            ({"fly-request-id": "abc-lhr"}, "", 200, "Fly.io Edge"),
+            ({"x-render-origin-server": "srv"}, "", 200, "Render Edge"),
+            ({"x-railway-edge": "railway/us"}, "", 200, "Railway Edge"),
+        ]
+        for hdrs, body, code, expected in http_cases:
+            hit = detect_waf_from_http(hdrs, body, code)
+            self.assertIsNotNone(hit, f"Missing HTTP detection for {expected}")
+            self.assertEqual(hit["waf_provider"], expected)
+
+        cname_cases = [
+            ("c12345.tier1.quicns.com", "QUIC.cloud CDN / WAF"),
+            ("123456.rsc.cdn77.org", "CDN77"),
+            ("zone.kxcdn.com", "KeyCDN"),
+            ("edge.cachefly.net", "CacheFly CDN"),
+            ("my-app.fly.dev", "Fly.io Edge"),
+            ("service.onrender.com", "Render Edge"),
+            ("web-prod.up.railway.app", "Railway Edge"),
+        ]
+        for cname, expected in cname_cases:
+            cm = classify_cname(cname)
+            self.assertIsNotNone(cm, f"Missing CNAME detection for {expected}")
+            self.assertEqual(cm["waf_provider"], expected)
 
 
 if __name__ == "__main__":
