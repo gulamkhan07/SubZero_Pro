@@ -33,8 +33,8 @@ class TestStealthDohAndProviders(unittest.TestCase):
         session = Mock()
         session.get.side_effect = [resp_429, resp_ok]
 
-        with patch("enumerator.active_scanner.socket.getaddrinfo") as mock_sock:
-            host, status, ips = _resolve_single_host("api.example.com", session=session, limiter=None)
+        with patch("socket.getaddrinfo") as mock_sock:
+            host, status, ips, _cname = _resolve_single_host("api.example.com", session_or_tls=session, limiter=None)
 
         self.assertEqual(host, "api.example.com")
         self.assertEqual(status, "resolved")
@@ -48,8 +48,8 @@ class TestStealthDohAndProviders(unittest.TestCase):
         session = Mock()
         session.get.return_value = resp_nx
 
-        with patch("enumerator.active_scanner.socket.getaddrinfo") as mock_sock:
-            host, status, ips = _resolve_single_host("missing.example.com", session=session, limiter=None)
+        with patch("socket.getaddrinfo") as mock_sock:
+            host, status, ips, _cname = _resolve_single_host("missing.example.com", session_or_tls=session, limiter=None)
 
         self.assertEqual(status, "nxdomain")
         self.assertEqual(ips, [])
@@ -320,9 +320,10 @@ class TestReliabilityAndStealthUpgrades(unittest.TestCase):
 
     @patch("enumerator.origin_verifier.requests.get")
     def test_origin_verifier_uses_stealth_user_agent(self, mock_get):
-        resp = Mock(status_code=200, text="<title>Example App</title>", headers={"Server": "nginx"})
+        resp = Mock(status_code=200, headers={"Server": "nginx"})
+        resp.iter_content.return_value = iter([b"<title>Example App</title>"])
         mock_get.return_value = resp
-        verify_single_origin_ip("203.0.113.10", "example.com", baseline={"title": "Example App"})
+        verify_single_origin_ip("138.201.50.1", "example.com", baseline={"title": "Example App"})
         sent_ua = mock_get.call_args.kwargs["headers"]["User-Agent"]
         self.assertNotIn("SubZero", sent_ua)
         self.assertIn("Mozilla/5.0", sent_ua)

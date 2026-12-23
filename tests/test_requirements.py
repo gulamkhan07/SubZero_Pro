@@ -55,12 +55,14 @@ class RequirementChecks(unittest.TestCase):
         )
 
     def test_go_bin_directories_are_checked(self):
+        from pathlib import Path
         with tempfile.TemporaryDirectory() as tmpdir:
             exe_path = os.path.join(tmpdir, 'amass')
             with open(exe_path, 'wb') as fh:
                 fh.write(b'fake')
 
-            with patch('enumerator.providers.shutil.which', return_value=None), \
+            with patch('enumerator.providers.PROJECT_ROOT', Path(tmpdir) / 'no_bundled_root'), \
+                 patch('enumerator.providers.shutil.which', return_value=None), \
                  patch('enumerator.providers._discover_go_bin_dirs', return_value=[tmpdir]):
                 self.assertEqual(resolve_binary('amass'), exe_path)
 
@@ -266,8 +268,9 @@ class RequirementChecks(unittest.TestCase):
                 self.assertEqual(diff['counts']['removed'], 1)
                 self.assertEqual(diff['counts']['unchanged'], 1)
 
+    @patch('enumerator.http_prober._resolve_host_ip', return_value='138.201.50.1')
     @patch('enumerator.http_prober.requests.get')
-    def test_http_prober_extracts_metadata(self, mock_get):
+    def test_http_prober_extracts_metadata(self, mock_get, _mock_ip):
         from enumerator.http_prober import probe_hosts
 
         mock_resp = Mock()

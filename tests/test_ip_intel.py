@@ -236,13 +236,13 @@ class TestIPIntel(unittest.TestCase):
         self.assertEqual(classify_cname("edge.arvancloud.ir")["waf_provider"], "ArvanCloud CDN")
 
     def test_new_waf_http_signatures(self):
-        # Barracuda
-        res_barr = detect_waf_from_http({"barra_counter_session": "123"}, "", 200)
+        # Barracuda (strict Set-Cookie matching)
+        res_barr = detect_waf_from_http({"Set-Cookie": "barra_counter_session=123; Path=/"}, "", 200)
         self.assertEqual(res_barr["waf_provider"], "Barracuda WAF")
         self.assertEqual(res_barr["badge_type"], "barracuda")
 
-        # Citrix NetScaler
-        res_citrix = detect_waf_from_http({"citrix_ns_id": "xyz"}, "", 200)
+        # Citrix NetScaler (strict Set-Cookie matching)
+        res_citrix = detect_waf_from_http({"Set-Cookie": "citrix_ns_id=xyz; Path=/"}, "", 200)
         self.assertEqual(res_citrix["waf_provider"], "Citrix NetScaler AppFirewall")
         self.assertEqual(res_citrix["badge_type"], "citrix")
 
@@ -264,14 +264,16 @@ class TestIPIntel(unittest.TestCase):
         self.assertFalse(moro["is_cdn"])
         self.assertIn("Moro Hub", moro["waf_provider"])
 
-        # e& Enterprise Cloud (Etisalat UAE) - 195.229.10.5
+        # e& Enterprise Cloud (Etisalat UAE consumer ISP) - 195.229.10.5
         etisalat = classify_ip("195.229.10.5")
-        self.assertTrue(etisalat["is_origin"])
+        self.assertFalse(etisalat["is_origin"])
+        self.assertEqual(etisalat["badge_type"], "isp")
         self.assertIn("e& Enterprise", etisalat["waf_provider"])
 
-        # du Enterprise Cloud (EITC UAE) - 80.227.96.15
+        # du Enterprise Cloud (EITC UAE consumer ISP) - 80.227.96.15
         du = classify_ip("80.227.96.15")
-        self.assertTrue(du["is_origin"])
+        self.assertFalse(du["is_origin"])
+        self.assertEqual(du["badge_type"], "isp")
         self.assertIn("du Enterprise", du["waf_provider"])
 
         # Core42 / G42 Cloud (UAE Sovereign Cloud) - 185.201.24.50

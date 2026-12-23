@@ -10,18 +10,43 @@ from enumerator.ip_intel import get_ip_geo, classify_ips
 from enumerator.cli import build_parser, run_cli_scan
 
 
+def _der_tlv(tag: int, content: bytes) -> bytes:
+    n = len(content)
+    if n < 0x80:
+        len_bytes = bytes([n])
+    elif n < 0x100:
+        len_bytes = bytes([0x81, n])
+    else:
+        len_bytes = bytes([0x82, (n >> 8) & 0xFF, n & 0xFF])
+    return bytes([tag]) + len_bytes + content
+
+
+def _make_san_cert_der(dns_names) -> bytes:
+    general_names = _der_tlv(0x30, b"".join(_der_tlv(0x82, d.encode("ascii")) for d in dns_names))
+    san_ext = _der_tlv(0x30, _der_tlv(0x06, b"\x55\x1d\x11") + _der_tlv(0x04, general_names))
+    exts = _der_tlv(0xA3, _der_tlv(0x30, san_ext))
+    tbs = _der_tlv(
+        0x30,
+        _der_tlv(0xA0, _der_tlv(0x02, b"\x02"))
+        + _der_tlv(0x02, b"\x01")
+        + _der_tlv(0x30, b"\x05\x00")
+        + _der_tlv(0x30, b"")
+        + _der_tlv(0x30, b"")
+        + _der_tlv(0x30, b"")
+        + _der_tlv(0x30, b"")
+        + exts,
+    )
+    return _der_tlv(0x30, tbs + _der_tlv(0x30, b"") + _der_tlv(0x03, b"\x00"))
+
+
 class TestAdvancedFeatures(unittest.TestCase):
 
     # -----------------------------------------------------------------------
     # 1. TLS SAN Certificate Scraper
     # -----------------------------------------------------------------------
     def test_extract_san_from_der(self):
-        # Create a synthetic DER fragment with 0x82 tags (dNSName)
-        # 0x82 followed by length byte and ASCII domain string
-        domain1 = b"api.example.com"
-        domain2 = b"admin.example.com"
-        fake_der = b"\x30\x50" + bytes([0x82, len(domain1)]) + domain1 + bytes([0x82, len(domain2)]) + domain2
-        
+        fake_der = _make_san_cert_der(["api.example.com", "admin.example.com"])
+
         extracted = extract_sans_from_der(fake_der)
         self.assertIn("api.example.com", extracted)
         self.assertIn("admin.example.com", extracted)
@@ -33,11 +58,10 @@ class TestAdvancedFeatures(unittest.TestCase):
         mock_ssl_sock = Mock()
         mock_conn.return_value.__enter__.return_value = mock_sock
         mock_ctx.return_value.wrap_socket.return_value.__enter__.return_value = mock_ssl_sock
-        
-        domain = b"portal.testdomain.com"
-        mock_ssl_sock.getpeercert.return_value = b"\x30\x30" + bytes([0x82, len(domain)]) + domain
-        
-        subs = scrape_host_tls("1.2.3.4", "testdomain.com", timeout=1.0)
+
+        mock_ssl_sock.getpeercert.return_value = _make_san_cert_der(["portal.testdomain.com"])
+
+        subs = scrape_host_tls("138.201.50.1", "testdomain.com", timeout=1.0)
         self.assertIn("portal.testdomain.com", subs)
 
     # -----------------------------------------------------------------------
@@ -76,69 +100,75 @@ class TestAdvancedFeatures(unittest.TestCase):
     # -----------------------------------------------------------------------
     # 3. True Origin IP Active Verification
     # -----------------------------------------------------------------------
+    @patch('enumerator.origin_verifier.resolve_host_public_ips', return_value=['138.201.50.1'])
     @patch('enumerator.origin_verifier.requests.get')
-    def test_verify_origin_candidates(self, mock_get):
+    def test_verify_origin_candidates(self, mock_get, _mock_dns):
         # Setup mock baseline response for https://example.com
         baseline_resp = Mock()
         baseline_resp.status_code = 200
-        baseline_resp.text = "<html><head><title>Example Domain</title></head><body>Welcome</body></html>"
+        baseline_resp.iter_content.return_value = iter([b"<html><head><title>Example Domain</title></head><body>Welcome</body></html>"])
         baseline_resp.headers = {'Server': 'nginx'}
 
-        # Setup mock candidate response for http://198.51.100.1 with Host: example.com
+        # Setup mock candidate response for https://138.201.50.1 with Host: example.com
         candidate_resp = Mock()
         candidate_resp.status_code = 200
-        candidate_resp.text = "<html><head><title>Example Domain</title></head><body>Welcome</body></html>"
+        candidate_resp.iter_content.return_value = iter([b"<html><head><title>Example Domain</title></head><body>Welcome</body></html>"])
         candidate_resp.headers = {'Server': 'nginx'}
 
         def side_effect(url, **kwargs):
-            if "198.51.100.1" in url:
+            if "138.201.50.1" in url:
                 return candidate_resp
             return baseline_resp
 
         mock_get.side_effect = side_effect
 
-        results = verify_origin_candidates(["198.51.100.1"], "example.com", max_workers=1, timeout=2.0)
-        self.assertIn("198.51.100.1", results)
-        self.assertTrue(results["198.51.100.1"]["is_confirmed_origin"])
-        self.assertIn("HTML Title", results["198.51.100.1"]["evidence"])
+        results = verify_origin_candidates(["138.201.50.1"], "example.com", max_workers=1, timeout=2.0)
+        self.assertIn("138.201.50.1", results)
+        self.assertTrue(results["138.201.50.1"]["is_confirmed_origin"])
+        self.assertIn("matches target baseline", results["138.201.50.1"]["evidence"])
 
     # -----------------------------------------------------------------------
     # 4. Reverse DNS (PTR) Subnet Sweeper
     # -----------------------------------------------------------------------
     def test_get_surrounding_ips(self):
-        ips = get_surrounding_ips("192.168.1.10", window=2)
-        # Should contain 192.168.1.8, .9, .10, .11, .12
+        ips = get_surrounding_ips("138.201.50.10", window=2)
+        # Should contain 138.201.50.8, .9, .10, .11, .12
         self.assertEqual(len(ips), 5)
-        self.assertEqual(ips[0], "192.168.1.8")
-        self.assertEqual(ips[-1], "192.168.1.12")
+        self.assertEqual(ips[0], "138.201.50.8")
+        self.assertEqual(ips[-1], "138.201.50.12")
 
-    @patch('enumerator.ptr_sweeper.lookup_ptr_single')
+    @patch('enumerator.ptr_sweeper.lookup_ptr_records')
     def test_sweep_ips_for_ptrs(self, mock_lookup):
-        mock_lookup.side_effect = lambda ip, *args, **kwargs: "dev-gateway.target.com" if ip == "192.168.1.5" else ""
+        mock_lookup.side_effect = lambda ip, *args, **kwargs: ["dev-gateway.target.com", "alt.target.com"] if ip == "138.201.50.5" else []
 
-        res = sweep_ips_for_ptrs(["192.168.1.5"], "target.com", sweep_surrounding=False)
+        res = sweep_ips_for_ptrs(["138.201.50.5"], "target.com", sweep_surrounding=False)
         self.assertIn("dev-gateway.target.com", res['discovered_subdomains'])
-        self.assertEqual(res['ptr_map']["192.168.1.5"], "dev-gateway.target.com")
+        self.assertIn("alt.target.com", res['discovered_subdomains'])
+        self.assertEqual(res['ptr_map']["138.201.50.5"], "dev-gateway.target.com")
 
     # -----------------------------------------------------------------------
     # 5. GeoIP & Country Intelligence
     # -----------------------------------------------------------------------
     def test_geoip_lookup(self):
-        # UAE IP
+        # UAE IP (consumer ISP AS8966 Etisalat -> classified as ISP, not Origin)
         geo_uae = get_ip_geo("5.32.10.5")
         self.assertEqual(geo_uae['country_code'], 'AE')
         self.assertEqual(geo_uae['country_flag'], '🇦🇪')
 
-        # Germany IP
+        # Germany IP (Hetzner cloud origin)
         geo_de = get_ip_geo("138.201.50.1")
         self.assertEqual(geo_de['country_code'], 'DE')
         self.assertEqual(geo_de['country_flag'], '🇩🇪')
 
         # Classification enrichment
-        intel = classify_ips(["5.32.10.5"])
-        self.assertEqual(intel['country_code'], 'AE')
-        self.assertEqual(intel['country_flag'], '🇦🇪')
-        self.assertTrue(intel['is_origin'])
+        intel_isp = classify_ips(["5.32.10.5"])
+        self.assertEqual(intel_isp['country_code'], 'AE')
+        self.assertEqual(intel_isp['country_flag'], '🇦🇪')
+        self.assertFalse(intel_isp['is_origin'])
+
+        intel_de = classify_ips(["138.201.50.1"])
+        self.assertEqual(intel_de['country_code'], 'DE')
+        self.assertTrue(intel_de['is_origin'])
 
     # -----------------------------------------------------------------------
     # 6. CLI Parser & Flags Integration

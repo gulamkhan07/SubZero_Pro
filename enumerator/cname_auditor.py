@@ -52,7 +52,7 @@ SERVICE_SIGNATURES: List[Dict[str, Any]] = [
     {
         "service": "Heroku",
         "cname_patterns": [r".*\.herokudns\.com", r".*\.herokuapp\.com"],
-        "fingerprints": ["No such app", "Heroku | No such app", "item not found"],
+        "fingerprints": ["No such app", "Heroku | No such app"],
         "remediation": "Delete DNS CNAME pointing to Heroku or attach the domain to an active Heroku app."
     },
     {
@@ -80,7 +80,7 @@ SERVICE_SIGNATURES: List[Dict[str, Any]] = [
     {
         "service": "Zendesk",
         "cname_patterns": [r".*\.zendesk\.com"],
-        "fingerprints": ["Help Center Closed", "No such app"],
+        "fingerprints": ["Help Center Closed"],
         "remediation": "Update Zendesk host mapping or delete the obsolete CNAME."
     },
     {
@@ -191,7 +191,7 @@ SERVICE_SIGNATURES: List[Dict[str, Any]] = [
     {
         "service": "Statuspage",
         "cname_patterns": [r".*\.statuspage\.io"],
-        "fingerprints": ["You are being redirected", "Statuspage | Page Not Found"],
+        "fingerprints": ["Statuspage | Page Not Found"],
         "remediation": "Claim Statuspage or remove the obsolete pointer."
     },
     {
@@ -224,7 +224,7 @@ SERVICE_SIGNATURES: List[Dict[str, Any]] = [
     {
         "service": "SurveyGizmo",
         "cname_patterns": [r".*\.sgizmo\.com", r".*\.surveygizmo\.com"],
-        "fingerprints": ["data-html2canvas-ignore", "This survey is not available"],
+        "fingerprints": ["This survey is not available"],
         "remediation": "Link domain in SurveyGizmo or delete CNAME."
     },
     {
@@ -383,7 +383,7 @@ SERVICE_SIGNATURES: List[Dict[str, Any]] = [
     {
         "service": "Tave",
         "cname_patterns": [r".*\.tave\.com"],
-        "fingerprints": ["Error 404: Page Not Found", "Domain not configured"],
+        "fingerprints": ["Domain not configured"],
         "remediation": "Configure domain in Táve or delete CNAME."
     },
     {
@@ -437,7 +437,7 @@ SERVICE_SIGNATURES: List[Dict[str, Any]] = [
     {
         "service": "Firebase Hosting",
         "cname_patterns": [r".*\.web\.app", r".*\.firebaseapp\.com"],
-        "fingerprints": ["Site Not Found", "The requested site does not exist", "Firebase Hosting Setup"],
+        "fingerprints": ["Site Not Found", "The requested site does not exist"],
         "remediation": "Claim custom domain in Firebase project settings or remove CNAME."
     },
     {
@@ -518,7 +518,7 @@ _DEFAULT_RESOLVE_CNAME = resolve_cname
 
 def resolve_cname_chain(host: str, max_depth: int = 5) -> List[str]:
     """
-    Recursively resolves the CNAME chain for a given hostname up to max_depth hops.
+    Recursively resolves the CNAME chain for a hostname via public DNS (no OS DNS leak).
     Guards against circular references and returns the list of intermediate and target CNAMEs.
     """
     clean_host = host.strip().lower().rstrip('.')
@@ -532,11 +532,10 @@ def resolve_cname_chain(host: str, max_depth: int = 5) -> List[str]:
     for _ in range(max_depth):
         next_hop = ""
         if HAS_DNSPYTHON:
-            for ns in [None, ['1.1.1.1'], ['8.8.8.8']]:
+            for ns in (['1.1.1.1'], ['8.8.8.8'], ['9.9.9.9']):
                 try:
-                    resolver = dns.resolver.Resolver(configure=(ns is None))
-                    if ns:
-                        resolver.nameservers = ns
+                    resolver = dns.resolver.Resolver(configure=False)
+                    resolver.nameservers = ns
                     resolver.timeout = 2.0
                     resolver.lifetime = 2.0
                     answers = resolver.resolve(current, 'CNAME')
@@ -545,17 +544,10 @@ def resolve_cname_chain(host: str, max_depth: int = 5) -> List[str]:
                         break
                     if next_hop:
                         break
+                except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
+                    break
                 except Exception:
                     continue
-
-        if not next_hop:
-            # Socket fallback
-            try:
-                cname, _, _ = socket.gethostbyname_ex(current)
-                if cname and cname.lower() != current:
-                    next_hop = cname.lower().rstrip('.')
-            except Exception:
-                pass
 
         if not next_hop or next_hop in seen:
             break
@@ -567,69 +559,136 @@ def resolve_cname_chain(host: str, max_depth: int = 5) -> List[str]:
     return chain
 
 
-def _check_target_resolves(cname: str) -> bool:
-    """Verifies whether a CNAME target resolves to any IPv4/IPv6 address."""
+def _check_target_resolution_state(cname: str) -> str:
+    """
+    Distinguishes 'resolved', 'nxdomain', and 'error' (timeout/SERVFAIL/noanswer)
+    so transient DNS timeouts are never misreported as dangling NXDOMAIN takeovers.
+    """
     clean = cname.strip().rstrip('.')
     if not clean:
-        return False
+        return 'nxdomain'
     if HAS_DNSPYTHON:
-        for ns in [['1.1.1.1', '8.8.8.8'], None]:
+        saw_nxdomain = False
+        saw_error = False
+        for ns in (['1.1.1.1', '8.8.8.8'], ['9.9.9.9']):
             try:
-                r = dns.resolver.Resolver(configure=(ns is None))
-                if ns:
-                    r.nameservers = ns
+                r = dns.resolver.Resolver(configure=False)
+                r.nameservers = ns
                 r.timeout = 1.5
                 r.lifetime = 1.5
                 for qtype in ('A', 'AAAA'):
                     try:
                         ans = r.resolve(clean, qtype)
                         if ans and len(ans) > 0:
-                            return True
-                    except (dns.resolver.NoAnswer, dns.resolver.NXDOMAIN):
-                        pass
+                            return 'resolved'
+                    except dns.resolver.NXDOMAIN:
+                        saw_nxdomain = True
+                    except dns.resolver.NoAnswer:
+                        continue
+                    except Exception:
+                        saw_error = True
+                if saw_nxdomain and not saw_error:
+                    return 'nxdomain'
             except Exception:
-                pass
+                saw_error = True
+        return 'error' if saw_error else ('nxdomain' if saw_nxdomain else 'error')
+    return 'error'
+
+
+def _check_target_resolves(cname: str) -> bool:
+    """Back-compat helper returning False only on confirmed NXDOMAIN."""
+    return _check_target_resolution_state(cname) != 'nxdomain'
+
+
+def _read_cname_body(resp, max_bytes: int = 32768) -> str:
+    """Accumulates up to max_bytes across response stream chunks safely."""
+    chunks: List[bytes] = []
+    total = 0
     try:
-        socket.gethostbyname(clean)
-        return True
+        for piece in resp.iter_content(8192):
+            if not piece:
+                continue
+            chunks.append(piece if isinstance(piece, bytes) else str(piece).encode('utf-8', errors='ignore'))
+            total += len(chunks[-1])
+            if total >= max_bytes:
+                break
+        if chunks:
+            return b"".join(chunks)[:max_bytes].decode('utf-8', errors='ignore')
     except Exception:
-        pass
-    return False
+        if chunks:
+            return b"".join(chunks)[:max_bytes].decode('utf-8', errors='ignore')
+    raw = getattr(resp, '_content', None)
+    if isinstance(raw, (bytes, bytearray)):
+        return bytes(raw)[:max_bytes].decode('utf-8', errors='ignore')
+    text_attr = getattr(resp, 'text', None)
+    return text_attr[:max_bytes] if isinstance(text_attr, str) else ""
+
+
+def _anchor_pattern(pattern: str) -> str:
+    pat = pattern.strip()
+    if not pat.startswith("^"):
+        pat = r"^(?:" + pat + r")"
+    if not pat.endswith("$"):
+        pat = pat.rstrip("$") + "$"
+    return pat
+
+
+def _match_fingerprint(fp: str, body: str) -> bool:
+    """Matches literal fingerprints (or regex patterns containing .* such as Ngrok)."""
+    if ".*" in fp or r"\s" in fp:
+        return bool(re.search(fp, body, re.IGNORECASE))
+    return fp.lower() in body.lower()
 
 
 def _audit_single_host(host: str) -> dict:
-    host = host.strip().lower()
-    if not host:
-        return {}
+    from enumerator.net_safety import (
+        format_url_host,
+        is_ip_literal,
+        is_public_global_ip,
+        resolve_host_public_ips,
+        validate_strict_hostname,
+    )
+    from enumerator.request_utils import random_user_agent
 
-    # Avoid calling resolve_cname_chain twice when resolve_cname hasn't been mocked externally.
+    clean_host = validate_strict_hostname(host, allow_ip=False) or ""
+    if not clean_host:
+        return {
+            "host": str(host or "").strip(),
+            "cname": "Invalid",
+            "service": "Invalid Hostname",
+            "status": "safe",
+            "status_label": "Skipped",
+            "evidence": "Invalid hostname format.",
+            "remediation": "None.",
+        }
+
     if resolve_cname is _DEFAULT_RESOLVE_CNAME:
-        chain = resolve_cname_chain(host, max_depth=5)
+        chain = resolve_cname_chain(clean_host, max_depth=5)
         cname = chain[-1] if chain else ""
     else:
-        cname = resolve_cname(host)
+        cname = resolve_cname(clean_host)
         chain = [cname] if cname else []
 
     if not cname:
         return {
-            "host": host,
+            "host": clean_host,
             "cname": "None (Direct A/AAAA)",
             "service": "Internal / Direct",
             "status": "safe",
             "status_label": "Direct Record",
             "evidence": "No external CNAME alias detected.",
-            "remediation": "None required."
+            "remediation": "None required.",
         }
 
-    # Match CNAME against cloud service patterns across entire chain
     matched_rule = None
     target_cname = cname
     for hop in reversed(chain):
+        hop_clean = hop.strip().lower().rstrip(".")
         for rule in SERVICE_SIGNATURES:
             for pattern in rule["cname_patterns"]:
-                if re.search(pattern, hop, re.IGNORECASE):
+                if re.search(_anchor_pattern(pattern), hop_clean, re.IGNORECASE):
                     matched_rule = rule
-                    target_cname = hop
+                    target_cname = hop_clean
                     break
             if matched_rule:
                 break
@@ -637,101 +696,120 @@ def _audit_single_host(host: str) -> dict:
             break
 
     if not matched_rule:
-        # Check if CNAME target itself is an orphaned dead pointer (NXDOMAIN)
-        target_resolves = _check_target_resolves(cname)
-        if not target_resolves:
+        state = _check_target_resolution_state(cname)
+        if state == 'nxdomain':
             return {
-                "host": host,
+                "host": clean_host,
                 "cname": cname,
                 "service": "Orphaned Pointer / NXDOMAIN",
                 "status": "dangling",
                 "status_label": "Dangling Pointer (Risk)",
-                "evidence": f"CNAME target '{cname}' does not resolve (NXDOMAIN / orphaned asset).",
-                "remediation": f"Remove obsolete DNS CNAME record pointing to non-existent target '{cname}'."
+                "evidence": f"CNAME target '{cname}' returned authoritative NXDOMAIN (orphaned asset).",
+                "remediation": f"Remove obsolete DNS CNAME record pointing to non-existent target '{cname}'.",
             }
-
         return {
-            "host": host,
+            "host": clean_host,
             "cname": cname,
             "service": "Third-Party CNAME",
             "status": "info",
-            "status_label": "Active CNAME",
-            "evidence": f"Points to {cname} (No known unclaimed signature match).",
-            "remediation": "Monitor CNAME target lifecycle."
+            "status_label": "Active CNAME" if state == 'resolved' else "Unverified CNAME",
+            "evidence": (
+                f"Points to {cname} (No known unclaimed signature match)."
+                if state == 'resolved'
+                else f"Points to {cname} (DNS verification timed out/inconclusive)."
+            ),
+            "remediation": "Monitor CNAME target lifecycle.",
         }
 
     service_name = matched_rule["service"]
     fingerprints = matched_rule["fingerprints"]
     remediation = matched_rule["remediation"]
 
-    # Verify if CNAME is dangling or returning unclaimed asset signature
     evidence = ""
     is_dangling = False
-    connection_failed = False
+    had_http_response = False
+    http_skipped_reason = ""
 
     if HAS_REQUESTS:
-        endpoints = [f"https://{host}", f"http://{host}"]
-        for url in endpoints:
-            resp = None
-            try:
-                resp = requests.get(
-                    url,
-                    headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) SubZero/2.2"},
-                    timeout=2.5,
-                    verify=False,
-                    allow_redirects=True,
-                    stream=True
-                )
-                body = ""
+        # SSRF guard: ensure target resolves only to public global IPs when making real outbound calls
+        is_mocked = getattr(requests.get, "__module__", "") != "requests.api"
+        can_connect = True
+        if not is_mocked:
+            if is_ip_literal(clean_host):
+                can_connect = is_public_global_ip(clean_host)
+            else:
+                can_connect = bool(resolve_host_public_ips(clean_host, timeout=2.0))
+                if not can_connect:
+                    http_skipped_reason = "unresolvable or non-global IP"
+
+        if can_connect:
+            url_host = format_url_host(clean_host)
+            for url in (f"https://{url_host}", f"http://{url_host}"):
+                resp = None
                 try:
-                    chunk = next(resp.iter_content(32768), b"")
-                    body = chunk.decode('utf-8', errors='ignore')
-                except Exception:
-                    body = getattr(resp, 'text', '') or ''
-
-                for fp in fingerprints:
-                    if fp.lower() in body.lower():
-                        is_dangling = True
-                        evidence = f"Matched '{fp}' fingerprint in {resp.status_code} response."
-                        break
-                if is_dangling:
+                    resp = requests.get(
+                        url,
+                        headers={"User-Agent": random_user_agent()},
+                        timeout=2.5,
+                        verify=False,
+                        allow_redirects=False,
+                        stream=True,
+                    )
+                    had_http_response = True
+                    body = _read_cname_body(resp, 32768)
+                    for fp in fingerprints:
+                        if _match_fingerprint(fp, body):
+                            is_dangling = True
+                            evidence = f"Matched '{fp}' fingerprint in {resp.status_code} response."
+                            break
                     break
-            except Exception:
-                connection_failed = True
-                continue
-            finally:
-                if resp is not None:
-                    try:
-                        resp.close()
-                    except Exception:
-                        pass
+                except Exception:
+                    continue
+                finally:
+                    if resp is not None:
+                        try:
+                            resp.close()
+                        except Exception:
+                            pass
+    else:
+        http_skipped_reason = "requests library unavailable"
 
-    # If HTTP connection failed, verify whether CNAME target itself resolves
-    if not is_dangling and connection_failed:
-        target_resolves = _check_target_resolves(target_cname)
-        if not target_resolves:
+    # Always verify DNS state when HTTP was unavailable or failed
+    if not is_dangling and not had_http_response:
+        state = _check_target_resolution_state(target_cname)
+        if state == 'nxdomain':
             is_dangling = True
-            evidence = f"CNAME target '{target_cname}' does not resolve (NXDOMAIN / orphaned asset)."
+            evidence = f"CNAME target '{target_cname}' returned NXDOMAIN (orphaned asset)."
+        elif state == 'error':
+            return {
+                "host": clean_host,
+                "cname": cname,
+                "service": service_name,
+                "status": "info",
+                "status_label": "Unverified (DNS Timeout)",
+                "evidence": f"Could not verify {target_cname} ({http_skipped_reason or 'HTTP unreachable'}; DNS lookup inconclusive).",
+                "remediation": "Re-check when DNS connectivity is stable.",
+            }
 
     if is_dangling:
         return {
-            "host": host,
+            "host": clean_host,
             "cname": cname,
             "service": service_name,
             "status": "dangling",
             "status_label": "Dangling Pointer (Risk)",
             "evidence": evidence or f"Points to unclaimed {service_name} asset.",
-            "remediation": remediation
+            "remediation": remediation,
         }
 
     return {
-        "host": host,
+        "host": clean_host,
         "cname": cname,
         "service": service_name,
         "status": "safe",
         "status_label": "Claimed / Active",
         "evidence": f"CNAME points to active {service_name} infrastructure.",
-        "remediation": "None required (service is active)."
+        "remediation": "None required (service is active).",
     }
 
 

@@ -66,7 +66,7 @@ uv run --with requests --with dnspython --with flask python -m unittest discover
 # Or with pytest:
 pytest tests/ -v
 ```
-All **174 test cases across 15 test files (+ `conftest.py`)** must pass with 100% green status, covering:
+All test cases across the **`tests/`** directory must pass with 100% green status (see `tests/` for all 18 `test_*.py` modules + `conftest.py`, including `test_ip_waf_detector.py`, `test_waf_upgrades.py`, and `test_stealth_and_streaming.py`), covering:
 - **`test_cli.py`**: Terminal CLI Engine, Wizard, silent piping, and Tool Exclusions.
 - **`test_dynamic_intelligence.py`**: Dynamic WAF/Cloud IP intelligence updater, ETag handling, and drop prevention.
 - **`test_ip_intel.py`**: IP Intelligence, ASN classification, and Origin Server vs CDN/WAF.
@@ -108,7 +108,7 @@ The application uses a **modular, decoupled architecture**:
 - **`correlation.py`**: Evidence-based correlation (`HTTP > CNAME > CIDR > ASN`) distinguishing confirmed WAFs, network ranges, direct origins, conflicts, and unknown IPs.
 - **`asn_rdap.py`**: Thread-safe zero-key Team Cymru DNS TXT lookup enriching live IPs with ASN, AS organization, and ISO country codes.
 - **`validation.py`**: Catastrophic drop (`>=50%`) and expansion protection with safe `baseline -> official` feed migration.
-- **`registry.py` / `models.py` / `config.py`**: Catalog of 53 cloud/WAF providers, dataclasses (`last_diff`), and environment config.
+- **`registry.py` / `models.py` / `config.py`**: Catalog of **84** cloud/WAF/ISP providers, dataclasses (`last_diff`), and environment config.
 - **`data/lkg_intelligence.json`**: Built-in Last-Known-Good baseline dataset for offline resilience.
 
 ### C. Reconnaissance & Security Auditing (`enumerator/`)
@@ -150,11 +150,13 @@ The application uses a **modular, decoupled architecture**:
 | `/api/shodan/free` | POST | `{"domain": "example.com", "ips": ["1.2.3.4"]}` | Shodan InternetDB open port harvester |
 | `/api/graph/data` | POST | `{"domain": "example.com", "results": [...]}` | Generates 3D topology graph nodes & links |
 | `/api/history` | GET | `?domain=example.com` | Lists historical scans from SQLite |
-| `/api/history/diff` | GET | `?old_id=<id>&new_id=<id>` | Calculates added / removed / persistent attack surface |
+| `/api/history/diff` | GET | `?old=<id>&new=<id>` (aliases: `scan_a`/`scan_b`, `old_id`/`new_id`) | Calculates added / removed / persistent attack surface |
+| `/api/intel/ip` | POST | `{"ips": ["1.1.1.1"], "active_probe": true}` | Direct IP WAF/CDN & Origin Bypass detector |
+| `/api/intel/domain-waf` | POST | `{"domain": "example.com"}` | Passive NS/MX/SPF WAF & origin leak audit |
 | `/api/download/zip` | GET | — | Downloads clean project ZIP archive |
-| `/api/results.txt` | GET | `?job_id=<id>` | Plaintext newline-delimited export |
-| `/api/results.csv` | GET | `?job_id=<id>` | Spreadsheet audit CSV export |
-| `/api/results.json` | GET | `?job_id=<id>` | Full structured JSON export |
+| `/api/results.txt` | GET | `?job=<id>` | Plaintext newline-delimited export |
+| `/api/results.csv` | GET | `?job=<id>` | Spreadsheet audit CSV export (formula-safe) |
+| `/api/results.json` | GET | `?job=<id>` | Full structured JSON export |
 
 ---
 
@@ -192,7 +194,7 @@ The application uses a **modular, decoupled architecture**:
 - **Active DNS Rate Limiting & Anti-Flagging**:
   Active DNS brute-forcing uses a thread-safe token-bucket rate limiter (default: 150 QPS) to prevent upstream Google DoH 429 rate-limiting and ISP UDP throttling, especially during bulk/batch scans. Configurable via `--rate <QPS>` in CLI or the UI rate limit dropdown.
 - **Subfinder Timeouts**:
-  Subfinder timeout is set to 70s to match its internal 60s `-max-time`. Zero premature kills.
+  Standard Subfinder timeout is 150s (`-max-time 2m`) and Deep 52-source `subfinder_all` timeout is 300s (`-max-time 4m`), both supporting cooperative cancellation.
 - **Tool Exclusions**:
   Users can skip any tool via `-x <tools>`, `--no-<tool>`, or through the interactive wizard. Excluded tools are **never called**.
 - **Amass Separation**:

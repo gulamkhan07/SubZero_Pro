@@ -2,17 +2,15 @@
 Evidence-Based Correlation Engine for SubZero.
 Combines CIDR network matching, ASN ownership, CNAME signatures, and HTTP fingerprints.
 Enforces evidence hierarchy: HTTP > CNAME > CIDR > ASN > RDAP.
-Distinguishes Network Provider from WAF Confirmation, and Unknown from Direct Origin.
+Distinguishes Network Provider / CDN hints from WAF Confirmation, and Unknown from Direct Origin.
 """
-from functools import lru_cache
 import logging
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 from enumerator.intelligence.asn_rdap import GLOBAL_ASN_RDAP, AsnRdapService, country_info_from_code
 from enumerator.intelligence.database import GLOBAL_DATABASE, IntelligenceDatabase
 from enumerator.intelligence.models import (
     EvidenceBundle,
-    ProviderCategory,
     SingleIPClassification,
 )
 from enumerator.intelligence.registry import PROVIDER_REGISTRY, get_provider
@@ -28,7 +26,7 @@ class CorrelationEngine:
     def __init__(
         self,
         db: Optional[IntelligenceDatabase] = None,
-        asn_service: Optional[AsnRdapService] = None
+        asn_service: Optional[AsnRdapService] = None,
     ):
         self.db = db or GLOBAL_DATABASE
         self.asn_service = asn_service or GLOBAL_ASN_RDAP
@@ -64,7 +62,7 @@ class CorrelationEngine:
 
         evidence = EvidenceBundle()
 
-        # 1. CIDR Network Lookup
+        # 1. CIDR Network Lookup (true cross-category LPM)
         cidr_match = self.db.lookup_ip(clean_ip)
         cidr_provider = None
         is_cdn_cidr = False
@@ -107,14 +105,19 @@ class CorrelationEngine:
             evidence.cname_match = True
             evidence.details["cname_provider"] = cname_match.get("waf_provider")
 
-        # 4. HTTP Evidence
-        if http_waf_info:
-            evidence.http_headers_match = bool(http_waf_info.get("waf_provider"))
-            evidence.http_body_match = bool(http_waf_info.get("is_blocked"))
-            evidence.details["http_provider"] = http_waf_info.get("waf_provider")
-            evidence.details["http_evidence"] = http_waf_info.get("evidence", "")
-            if http_waf_info.get("layers"):
-                evidence.details["waf_layers"] = http_waf_info.get("layers")
+        # 4. HTTP Evidence (ignore origin-CA TLS hints as edge WAF protection)
+        effective_http = None
+        if http_waf_info and http_waf_info.get("waf_provider"):
+            if http_waf_info.get("is_origin_ca"):
+                evidence.details["origin_ca_detected"] = http_waf_info.get("evidence", "Origin CA certificate")
+            else:
+                effective_http = http_waf_info
+                evidence.http_headers_match = True
+                evidence.http_body_match = bool(http_waf_info.get("is_blocked"))
+                evidence.details["http_provider"] = http_waf_info.get("waf_provider")
+                evidence.details["http_evidence"] = http_waf_info.get("evidence", "")
+                if http_waf_info.get("layers"):
+                    evidence.details["waf_layers"] = http_waf_info.get("layers")
 
         # ---------------------------------------------------------------------
         # Correlation & Evidence Hierarchy Resolution
@@ -128,17 +131,19 @@ class CorrelationEngine:
         confidence = "none"
         status = "classified"
 
-        # Signal 1: HTTP-Level Evidence (Highest Authority for active protection)
-        if http_waf_info and http_waf_info.get("waf_provider"):
-            http_p = http_waf_info["waf_provider"]
+        # Signal 1: HTTP-Level Evidence
+        if effective_http:
+            http_p = effective_http["waf_provider"]
             service_provider = http_p
             waf_provider = http_p
-            waf_confirmed = True
+            is_passive_hint = bool(effective_http.get("is_passive_hint") or effective_http.get("is_cdn_only"))
+            is_tls_only = bool(effective_http.get("detected_via") == "tls_cert")
+            waf_confirmed = not is_passive_hint and not is_tls_only
             is_cdn = True
             is_origin = False
-            badge_type = http_waf_info.get("badge_type") or "waf"
+            badge_type = effective_http.get("badge_type") or "waf"
             label = http_p
-            confidence = "high"
+            confidence = "high" if waf_confirmed else "medium"
 
         # Signal 2: CNAME-Level Evidence
         elif cname_match:
@@ -150,10 +155,19 @@ class CorrelationEngine:
             badge_type = cname_match["badge_type"]
             label = f"{cname_p} (CNAME)"
 
-            # If CNAME and CIDR agree -> high confidence
-            if cidr_provider and (cidr_provider.lower() in cname_p.lower() or cname_p.lower() in cidr_provider.lower()):
+            # Exact provider equality prevents "Microsoft Azure" colliding with "Microsoft Azure WAF"
+            if cidr_provider and cidr_provider.lower() == cname_p.lower():
                 waf_confirmed = is_cdn
                 confidence = "high"
+            elif cidr_provider and cidr_provider.lower() != cname_p.lower():
+                # CNAME disagrees with CIDR: do not confirm WAF without live HTTP proof
+                waf_confirmed = False
+                confidence = "medium"
+                status = "conflicting"
+                evidence.details["conflict_candidates"] = [
+                    {"provider": cidr_provider, "cidr_match": True, "cname_match": False},
+                    {"provider": cname_p, "cidr_match": False, "cname_match": True},
+                ]
             else:
                 waf_confirmed = is_cdn
                 confidence = "medium"
@@ -168,14 +182,18 @@ class CorrelationEngine:
 
             if is_cdn:
                 waf_provider = cidr_provider
-                # CIDR match alone indicates provider network detected, NOT definitive active WAF rule enforcement
+                # CIDR match alone indicates provider network detected, NOT active WAF enforcement
                 waf_confirmed = False
                 confidence = "medium"
-            else:
-                # Cloud Origin candidate (AWS EC2, Hetzner, etc.)
+            elif is_origin:
                 waf_provider = cidr_provider
                 waf_confirmed = False
-                confidence = "high" if is_origin else "medium"
+                confidence = "high"
+            else:
+                # Consumer/enterprise ISP telecom allocation (not guaranteed direct-origin hosting)
+                waf_provider = cidr_provider
+                waf_confirmed = False
+                confidence = "low"
 
         # Signal 4: ASN-Only Evidence
         elif asn_providers:
@@ -190,7 +208,7 @@ class CorrelationEngine:
                 waf_provider = asn_p
             confidence = "low"
 
-        # Signal 5: Completely Unrecognized -> UNKNOWN MUST NOT EQUAL DIRECT ORIGIN (Phase 15)
+        # Signal 5: Unrecognized -> Unknown MUST NOT equal Direct Origin
         else:
             network_provider = "Unknown"
             service_provider = "Unknown"
@@ -203,7 +221,7 @@ class CorrelationEngine:
             confidence = "none"
             status = "unknown"
 
-        # Check for ASN vs CIDR discrepancy
+        # Genuine cross-vendor ASN vs CIDR discrepancy (ignores shared-ASN same-vendor pairs)
         is_conflict, conflict_candidates = self.asn_service.detect_asn_cidr_conflict(cidr_provider, asn_providers)
         if is_conflict:
             status = "conflicting"
@@ -230,8 +248,8 @@ class CorrelationEngine:
             country_flag=c_flag,
             status=status,
             asn=effective_asn,
-            asn_org=asn_info.get("asn_org", ""),
-            rdap_org=asn_info.get("rdap_org", ""),
+            asn_org=asn_org,
+            rdap_org=rdap_org,
         )
 
     def classify_cname_strict(self, cname_str: str) -> Optional[Dict[str, Any]]:
@@ -264,12 +282,13 @@ class CorrelationEngine:
         http_waf_info: Optional[Dict[str, Any]] = None,
         get_geo_func=None,
         live_asn: Optional[bool] = None,
+        live_rdap: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """
-        Classifies every resolved IP independently, gathers per-IP evidence,
-        and constructs an aggregate summary without discarding secondary IPs.
+        Classifies every unique resolved IP independently, avoids broadcasting single-IP
+        HTTP hints across unrelated secondary IPs, and reports mixed CDN+Origin exposure clearly.
         """
-        valid_ips = [ip.strip() for ip in (ip_list or []) if ip and ip.strip()]
+        valid_ips = list(dict.fromkeys(ip.strip() for ip in (ip_list or []) if isinstance(ip, str) and ip.strip()))
 
         if not valid_ips:
             cname_res = self.classify_cname_strict(cname_str) if cname_str else None
@@ -284,10 +303,12 @@ class CorrelationEngine:
                     "badge_type": cname_res["badge_type"],
                     "label": f"{cname_res['waf_provider']} (CNAME)",
                     "cname": cname_str.strip(),
+                    "mixed_cdn_and_origin": False,
                     "summary": {
                         "providers": [cname_res["waf_provider"]],
                         "has_cdn": cname_res["is_cdn"],
                         "has_origin_candidate": cname_res["is_origin"],
+                        "total_ips": 0,
                     },
                 }
             return {
@@ -299,17 +320,26 @@ class CorrelationEngine:
                 "is_origin": False,
                 "badge_type": "none",
                 "label": "No IP",
+                "mixed_cdn_and_origin": False,
                 "summary": {
                     "providers": [],
                     "has_cdn": False,
                     "has_origin_candidate": False,
+                    "total_ips": 0,
                 },
             }
 
-        # Classify each IP independently
         classifications: List[SingleIPClassification] = []
-        for ip in valid_ips:
-            cls = self.classify_single_ip(ip, cname_str=cname_str, http_waf_info=http_waf_info, live_asn=live_asn)
+        for idx, ip in enumerate(valid_ips):
+            # Only apply host-level http_waf_info to the probed primary IP (index 0)
+            per_ip_http = http_waf_info if idx == 0 else None
+            cls = self.classify_single_ip(
+                ip,
+                cname_str=cname_str,
+                http_waf_info=per_ip_http,
+                live_asn=live_asn,
+                live_rdap=live_rdap,
+            )
             if get_geo_func:
                 geo = get_geo_func(ip)
                 if not (geo.get("country_name") in ("Global", "Unknown") and cls.country_code):
@@ -319,13 +349,13 @@ class CorrelationEngine:
             classifications.append(cls)
 
         primary_cls = classifications[0]
-
-        # Aggregate summary across all IPs
-        detected_providers = list(dict.fromkeys(c.waf_provider for c in classifications if c.waf_provider not in ("None", "Unknown")))
+        detected_providers = list(
+            dict.fromkeys(c.waf_provider for c in classifications if c.waf_provider not in ("None", "Unknown"))
+        )
         has_cdn = any(c.is_cdn for c in classifications)
         has_origin = any(c.is_origin for c in classifications)
+        mixed = has_cdn and has_origin
 
-        # Legacy-compatible primary payload enriched with multi-IP data
         result: Dict[str, Any] = {
             "primary_ip": primary_cls.ip,
             "all_ips": valid_ips,
@@ -334,7 +364,8 @@ class CorrelationEngine:
             "is_origin": primary_cls.is_origin,
             "waf_provider": primary_cls.waf_provider,
             "badge_type": primary_cls.badge_type,
-            "label": primary_cls.label,
+            "label": (f"{primary_cls.label} [Mixed CDN+Origin]" if mixed else primary_cls.label),
+            "mixed_cdn_and_origin": mixed,
             "country_name": primary_cls.country_name,
             "country_code": primary_cls.country_code,
             "country_flag": primary_cls.country_flag,
@@ -344,11 +375,11 @@ class CorrelationEngine:
                 "providers": detected_providers,
                 "has_cdn": has_cdn,
                 "has_origin_candidate": has_origin,
+                "mixed_cdn_and_origin": mixed,
                 "total_ips": len(valid_ips),
             },
         }
 
-        # If primary IP is origin/unknown but CNAME definitively points to a CDN/WAF:
         cname_match = self.classify_cname_strict(cname_str) if cname_str else None
         if cname_match and not result["is_cdn"]:
             result["is_cdn"] = True
@@ -357,6 +388,9 @@ class CorrelationEngine:
             result["badge_type"] = cname_match["badge_type"]
             result["label"] = f"{cname_match['waf_provider']} (CNAME)"
             result["cname"] = cname_str.strip()
+            result["summary"]["has_cdn"] = True
+            if cname_match["waf_provider"] not in result["summary"]["providers"]:
+                result["summary"]["providers"].append(cname_match["waf_provider"])
 
         return result
 

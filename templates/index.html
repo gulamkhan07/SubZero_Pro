@@ -1768,12 +1768,61 @@
       });
     }
 
-    function isIpLiteralInput(val) {
-      const cleaned = (val || '').trim().replace(/^https?:\/\//i, '').split('/')[0].replace(/^\[|\]$/g, '');
-      const ipv4Re = /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
-      const ipv6Re = /^[0-9a-f:]+$/i;
-      return ipv4Re.test(cleaned) || (cleaned.includes(':') && ipv6Re.test(cleaned));
+    function safeHttpUrl(rawUrl) {
+      try {
+        const parsed = new URL(String(rawUrl || ''), window.location.origin);
+        return (parsed.protocol === 'http:' || parsed.protocol === 'https:') ? parsed.href : '#';
+      } catch (e) {
+        return '#';
+      }
     }
+
+    function csvSafeCell(val) {
+      const s = String(val ?? '');
+      const neutralized = /^[=+\-@\t\r]/.test(s) ? "'" + s : s;
+      return `"${neutralized.replace(/"/g, '""')}"`;
+    }
+
+    function isValidIpv4(s) {
+      return /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/.test(s);
+    }
+
+    function isValidIpv6(s) {
+      if (!s || !s.includes(':')) return false;
+      const withoutZone = s.split('%')[0];
+      try {
+        const u = new URL(`http://[${withoutZone}]/`);
+        return u.hostname.startsWith('[') && u.hostname.endsWith(']');
+      } catch (e) {
+        return false;
+      }
+    }
+
+    function cleanIpTokenForRedirect(tok) {
+      let c = (tok || '').trim().replace(/^https?:\/\//i, '');
+      c = c.split('/')[0].split('?')[0].split('#')[0];
+      if (c.includes('@')) c = c.split('@').pop();
+      if (c.startsWith('[') && c.includes(']')) {
+        c = c.slice(1, c.indexOf(']'));
+      } else if ((c.match(/:/g) || []).length === 1 && c.includes('.')) {
+        c = c.split(':')[0];
+      }
+      return c.trim();
+    }
+
+    function isIpLiteralInput(val) {
+      const raw = (val || '').trim();
+      if (!raw) return false;
+      const tokens = raw.split(/[\s,]+/).filter(Boolean);
+      if (tokens.length === 0) return false;
+      return tokens.every(tok => {
+        if (/\/\d{1,3}$/.test(tok) && !/^https?:\/\//i.test(tok)) return false;
+        const c = cleanIpTokenForRedirect(tok);
+        return isValidIpv4(c) || isValidIpv6(c);
+      });
+    }
+
+    let completionTimer = null;
 
     async function startScan() {
       const domainInput = document.getElementById('domain');
@@ -1789,6 +1838,11 @@
           ipInput.value = domain;
           updateIpWafCount();
         }
+        // Reset host_header & verify_origin on automatic redirect to avoid cross-target probing
+        const hostHeaderEl = document.getElementById('ipwaf-host-header');
+        if (hostHeaderEl) hostHeaderEl.value = '';
+        const verifyOriginEl = document.getElementById('ipwaf-verify-origin');
+        if (verifyOriginEl) verifyOriginEl.checked = false;
         switchPlatformTab('ipwaf');
         runIpWafAnalysis();
         return;
@@ -1962,15 +2016,24 @@
           if (pollTimer) clearTimeout(pollTimer);
           pollTimer = null;
           hudProgressFill.style.width = '100%';
-          setTimeout(() => handleJobCompleted(data), 350);
+          if (completionTimer) clearTimeout(completionTimer);
+          const finishedJobId = pollingJobId;
+          completionTimer = setTimeout(() => {
+            completionTimer = null;
+            if (activeJobId === finishedJobId) handleJobCompleted(data);
+          }, 350);
         } else if (data.status === 'cancelled') {
           cleanupScanState();
           setStatus('idle', 'Scan was cancelled.');
+        } else if (data.status === 'failed') {
+          cleanupScanState();
+          setStatus('error', data.progress || 'Scan failed.');
         } else {
           setStatus('loading', data.progress || 'Scanning selected engines...');
           scheduleNextPoll(350);
         }
       } catch (err) {
+        if (activeJobId !== pollingJobId) return;
         cleanupScanState();
         setStatus('error', 'Error monitoring scan: ' + err.message);
       } finally {
@@ -1981,6 +2044,8 @@
     function cleanupScanState() {
       if (pollTimer) clearTimeout(pollTimer);
       pollTimer = null;
+      if (completionTimer) clearTimeout(completionTimer);
+      completionTimer = null;
       isScanPollInFlight = false;
       stopClock();
       stopTicker();
@@ -1992,18 +2057,32 @@
 
     async function cancelScan() {
       if (!activeJobId) return;
+      const targetJobId = activeJobId;
+      if (pollTimer) clearTimeout(pollTimer);
+      pollTimer = null;
+      if (completionTimer) clearTimeout(completionTimer);
+      completionTimer = null;
       try {
         cancelBtn.disabled = true;
         setStatus('loading', 'Cancelling scan...');
-        await fetch(`/api/scan/${activeJobId}/cancel`, { method: 'POST' });
+        const res = await fetch(`/api/scan/${encodeURIComponent(targetJobId)}/cancel`, { method: 'POST' });
+        if (!res.ok) {
+          const errData = await res.json().catch(() => ({}));
+          setStatus('error', errData.error || 'Failed to cancel scan.');
+          return;
+        }
+        cleanupScanState();
+        setStatus('idle', 'Scan was cancelled.');
       } catch (e) {
         console.error('Cancel request failed', e);
+        setStatus('error', 'Cancel request failed: ' + e.message);
       } finally {
         cancelBtn.disabled = false;
       }
     }
 
     function handleJobCompleted(data) {
+      if (activeJobId && data && data.id && data.id !== activeJobId) return;
       if (data.logs && data.logs.length > 0) {
         appendTerminalLogs(data.logs);
       }
@@ -2096,7 +2175,7 @@
             wafBadge.textContent = m.waf_provider || 'WAF Protected';
             wafBadge.title = `Protected by: ${m.waf_provider}`;
             mainMetaEl.appendChild(wafBadge);
-          } else if (m.is_origin || m.dns === 'resolved') {
+          } else if (m.is_origin) {
             wafBadge.className = 'badge badge-origin-ip';
             wafBadge.textContent = 'Direct Origin IP 🔥';
             wafBadge.title = 'Direct Origin Server IP (Potential WAF Bypass Target!)';
@@ -2415,7 +2494,7 @@
           <div class="drawer-card">
             <span class="drawer-card-label">Geographic Location</span>
             <div class="drawer-card-content">
-              <span class="badge badge-geo">${geoFlag} ${escapeHtml(geoCountry)} ${escapeHtml(geoCode)}</span>
+              <span class="badge badge-geo">${escapeHtml(geoFlag)} ${escapeHtml(geoCountry)} ${escapeHtml(geoCode)}</span>
             </div>
           </div>`;
 
@@ -2830,7 +2909,10 @@
 
       const matching = allReceivedLogs.filter(matchesFilter);
       if (matching.length === 0) {
-        termBody.innerHTML = `<div class="terminal-line muted-line">[00:00:00] No queries matching tab '${filterType}' yet.</div>`;
+        const emptyEl = document.createElement('div');
+        emptyEl.className = 'terminal-line muted-line';
+        emptyEl.textContent = `[00:00:00] No queries matching tab '${filterType}' yet.`;
+        termBody.appendChild(emptyEl);
         return;
       }
 
@@ -3021,7 +3103,7 @@
 
       if (sources.length === 0 && !activeDns) {
         if (validateDns) {
-          // Smart seamless handover: User wants to directly check live domains!
+          // Directly probe the typed domains instead of silently pulling an older batch
           const liveSec = document.getElementById('batch-live-section');
           const liveInput = document.getElementById('batch-live-input');
           const liveResolverSelect = document.getElementById('batch-live-resolver');
@@ -3031,19 +3113,11 @@
           if (liveSec) {
             liveSec.scrollIntoView({ behavior: 'smooth', block: 'start' });
           }
-          loadSubdomainsFromBatch().then(() => {
-            if (liveInput && !liveInput.value.trim() && domains.length > 0) {
-              liveInput.value = domains.join('\n');
-              updateBatchLiveInputCount();
-            }
-            runBatchLiveCheck();
-          }).catch(() => {
-            if (liveInput && domains.length > 0) {
-              liveInput.value = domains.join('\n');
-              updateBatchLiveInputCount();
-            }
-            runBatchLiveCheck();
-          });
+          if (liveInput && domains.length > 0) {
+            liveInput.value = domains.join('\n');
+            updateBatchLiveInputCount();
+          }
+          runBatchLiveCheck();
           return;
         }
         alert('Select at least one discovery source or enable active DNS brute-force for batch scanning.');
@@ -3099,13 +3173,45 @@
       }
     }
 
+    let isBatchPollInFlight = false;
+    let batchPollFailCount = 0;
+
+    function stopBatchPolling() {
+      if (batchPollTimer) clearTimeout(batchPollTimer);
+      batchPollTimer = null;
+      isBatchPollInFlight = false;
+    }
+
     function pollBatchStatus(batchId) {
-      if (batchPollTimer) clearInterval(batchPollTimer);
-      batchPollTimer = setInterval(async () => {
+      stopBatchPolling();
+      batchPollFailCount = 0;
+      const tick = async () => {
+        if (activeBatchId && activeBatchId !== batchId) {
+          stopBatchPolling();
+          return;
+        }
+        if (isBatchPollInFlight) return;
+        isBatchPollInFlight = true;
         try {
-          const res = await fetch(`/api/batch/${batchId}`);
+          const res = await fetch(`/api/batch/${encodeURIComponent(batchId)}`);
+          if (!res.ok) {
+            batchPollFailCount += 1;
+            if (res.status === 404 || batchPollFailCount >= 5) {
+              stopBatchPolling();
+              document.getElementById('batch-status-msg').textContent = `Batch status unavailable (HTTP ${res.status}).`;
+              document.getElementById('batch-start-btn').disabled = false;
+              document.getElementById('batch-cancel-btn').classList.add('hidden');
+              return;
+            }
+            batchPollTimer = setTimeout(tick, 1500);
+            return;
+          }
+          batchPollFailCount = 0;
           const data = await res.json();
-          if (!res.ok) return;
+          if (activeBatchId && activeBatchId !== batchId) {
+            stopBatchPolling();
+            return;
+          }
 
           const total = data.total_domains || 1;
           const completed = data.completed_count || 0;
@@ -3116,21 +3222,34 @@
           document.getElementById('batch-current-domain').textContent = data.current_domain || 'Processing...';
           document.getElementById('batch-status-msg').textContent = data.status === 'completed'
             ? `Batch completed! Discovered ${data.total_subdomains_found} total subdomains.`
-            : `Executing scan on ${data.current_domain || 'next domain'}...`;
+            : (data.status === 'cancelled' ? 'Batch cancelled.' : (data.status === 'failed' ? (data.progress || 'Batch finished with errors.') : `Executing scan on ${data.current_domain || 'next domain'}...`));
 
           renderBatchSummaryTable(data.domains);
 
-          if (data.status === 'completed' || data.status === 'cancelled') {
-            clearInterval(batchPollTimer);
-            batchPollTimer = null;
+          if (data.status === 'completed' || data.status === 'cancelled' || data.status === 'failed') {
+            stopBatchPolling();
             document.getElementById('batch-start-btn').disabled = false;
             document.getElementById('batch-cancel-btn').classList.add('hidden');
             document.getElementById('batch-total-subdomains').textContent = `${data.total_subdomains_found} Total Subdomains Discovered`;
+            return;
           }
+          batchPollTimer = setTimeout(tick, 1000);
         } catch (e) {
           console.error('Batch status check failed', e);
+          batchPollFailCount += 1;
+          if (batchPollFailCount >= 5) {
+            stopBatchPolling();
+            document.getElementById('batch-status-msg').textContent = 'Lost connection while monitoring batch.';
+            document.getElementById('batch-start-btn').disabled = false;
+            document.getElementById('batch-cancel-btn').classList.add('hidden');
+            return;
+          }
+          batchPollTimer = setTimeout(tick, 2000);
+        } finally {
+          isBatchPollInFlight = false;
         }
-      }, 1000);
+      };
+      batchPollTimer = setTimeout(tick, 300);
     }
 
     function renderBatchSummaryTable(domains) {
@@ -3138,27 +3257,67 @@
       tbody.innerHTML = '';
       (domains || []).forEach(d => {
         const tr = document.createElement('tr');
-        
-        let statusBadge = `<span class="badge badge-dns">${d.status}</span>`;
-        if (d.status === 'completed') statusBadge = `<span class="badge badge-conf-high">completed</span>`;
-        if (d.status === 'scanning') statusBadge = `<span class="badge badge-active">scanning...</span>`;
-        if (d.status === 'failed') statusBadge = `<span class="badge badge-dns badge-unresolved">failed</span>`;
+        const safeDom = escapeHtml(d.domain || '');
+        const safeStatus = escapeHtml(d.status || 'queued');
+        const safeJobId = encodeURIComponent(d.job_id || '');
 
-        let actionBtns = '-';
+        let statusBadge = `<span class="badge badge-dns">${safeStatus}</span>`;
+        if (d.status === 'completed') statusBadge = `<span class="badge badge-conf-high">completed</span>`;
+        else if (d.status === 'scanning') statusBadge = `<span class="badge badge-active">scanning...</span>`;
+        else if (d.status === 'failed') statusBadge = `<span class="badge badge-dns badge-unresolved">failed</span>`;
+        else if (d.status === 'cancelled') statusBadge = `<span class="badge badge-dns">cancelled</span>`;
+
+        const tdDomain = document.createElement('td');
+        const strongDom = document.createElement('strong');
+        strongDom.textContent = d.domain || '';
+        tdDomain.appendChild(strongDom);
+
+        const tdStatus = document.createElement('td');
+        tdStatus.innerHTML = statusBadge;
+
+        const tdCount = document.createElement('td');
+        const cntSpan = document.createElement('span');
+        cntSpan.className = 'hud-target-text';
+        cntSpan.style.fontSize = '13px';
+        cntSpan.textContent = String(d.subdomain_count || 0);
+        tdCount.appendChild(cntSpan);
+
+        const tdActions = document.createElement('td');
         if (d.job_id) {
-          actionBtns = `
-            <button type="button" class="action-btn" onclick="checkLiveForTargetDomain('${d.domain}', '${d.job_id}')" style="font-size:11px; padding:4px 8px; color:var(--text); border-color:#383838;" title="Check Live subdomains for ${d.domain}">⚡ Live Check</button>
-            <a href="/api/results.html?job=${d.job_id}" class="action-btn" download style="font-size:11px; padding:4px 8px;">HTML</a>
-            <a href="/api/results.csv?job=${d.job_id}" class="action-btn" download style="font-size:11px; padding:4px 8px;">CSV</a>
-          `;
+          const liveBtn = document.createElement('button');
+          liveBtn.type = 'button';
+          liveBtn.className = 'action-btn';
+          liveBtn.style.cssText = 'font-size:11px; padding:4px 8px; color:var(--text); border-color:#383838;';
+          liveBtn.title = `Check Live subdomains for ${d.domain || ''}`;
+          liveBtn.textContent = '⚡ Live Check';
+          liveBtn.addEventListener('click', () => checkLiveForTargetDomain(d.domain, d.job_id));
+          tdActions.appendChild(liveBtn);
+          tdActions.appendChild(document.createTextNode(' '));
+
+          const htmlA = document.createElement('a');
+          htmlA.href = `/api/results.html?job=${safeJobId}`;
+          htmlA.className = 'action-btn';
+          htmlA.setAttribute('download', '');
+          htmlA.style.cssText = 'font-size:11px; padding:4px 8px;';
+          htmlA.textContent = 'HTML';
+          tdActions.appendChild(htmlA);
+          tdActions.appendChild(document.createTextNode(' '));
+
+          const csvA = document.createElement('a');
+          csvA.href = `/api/results.csv?job=${safeJobId}`;
+          csvA.className = 'action-btn';
+          csvA.setAttribute('download', '');
+          csvA.style.cssText = 'font-size:11px; padding:4px 8px;';
+          csvA.textContent = 'CSV';
+          tdActions.appendChild(csvA);
+        } else {
+          tdActions.textContent = '-';
         }
 
-        tr.innerHTML = `
-          <td><strong>${d.domain}</strong></td>
-          <td>${statusBadge}</td>
-          <td><span class="hud-target-text" style="font-size:13px;">${d.subdomain_count || 0}</span></td>
-          <td>${actionBtns}</td>
-        `;
+        tr.appendChild(tdDomain);
+        tr.appendChild(tdStatus);
+        tr.appendChild(tdCount);
+        tr.appendChild(tdActions);
         tbody.appendChild(tr);
       });
     }
@@ -3505,34 +3664,44 @@
           ? `<span class="badge badge-dns-live" style="background:#052e16; color:#4ade80; border:1px solid #166534;">LIVE (${liveLabel})</span>`
           : `<span class="badge badge-dns-dead" style="background:#171717; color:#737373; border:1px solid #262626;">DEAD</span>`;
 
-        let infraDetails = primaryIp;
+        let infraDetails = escapeHtml(primaryIp);
         if (waf) {
-          infraDetails += ` <span class="badge badge-cached" style="font-size:10px; margin-left:4px;">${waf}</span>`;
+          infraDetails += ` <span class="badge badge-cached" style="font-size:10px; margin-left:4px;">${escapeHtml(waf)}</span>`;
         }
         if (ips.length > 1) {
           infraDetails += ` <span style="font-size:11px; color:var(--muted);">(+${ips.length - 1} IPs)</span>`;
         }
 
         let extraMeta = [];
-        if (cname) extraMeta.push(`<span style="color:#94a3b8; font-size:11px;">CNAME: ${cname}</span>`);
-        if (resolver) extraMeta.push(`<span style="color:var(--muted); font-size:11px;">via ${resolver}</span>`);
-        if (r.title && r.title !== '—') extraMeta.push(`<span style="color:#e2e8f0; font-size:11px;">"${r.title.slice(0, 30)}"</span>`);
-        if (r.response_time_ms) extraMeta.push(`<span style="color:#a3a3a3; font-size:10px;">${r.response_time_ms}ms</span>`);
+        if (cname) extraMeta.push(`<span style="color:#94a3b8; font-size:11px;">CNAME: ${escapeHtml(cname)}</span>`);
+        if (resolver) extraMeta.push(`<span style="color:var(--muted); font-size:11px;">via ${escapeHtml(resolver)}</span>`);
+        if (r.title && r.title !== '—') extraMeta.push(`<span style="color:#e2e8f0; font-size:11px;">"${escapeHtml(String(r.title).slice(0, 30))}"</span>`);
+        if (r.response_time_ms) extraMeta.push(`<span style="color:#a3a3a3; font-size:10px;">${escapeHtml(String(r.response_time_ms))}ms</span>`);
 
+        const safeHostHref = escapeHtml(safeHttpUrl(r.url || `http://${host}`));
         tr.innerHTML = `
           <td style="color:var(--muted); font-size:11px; font-family:var(--font-mono);">${idx + 1}</td>
           <td>
-            <a href="http://${host}" target="_blank" rel="noopener" style="font-family:var(--font-mono); font-size:13px; color:${isLive ? '#ffffff' : '#737373'}; font-weight:500; text-decoration:none;">
-              ${host}
+            <a href="${safeHostHref}" target="_blank" rel="noopener noreferrer" style="font-family:var(--font-mono); font-size:13px; color:${isLive ? '#ffffff' : '#737373'}; font-weight:500; text-decoration:none;">
+              ${escapeHtml(host)}
             </a>
           </td>
           <td>${statusBadge}</td>
           <td style="font-family:var(--font-mono); font-size:12.5px;">${infraDetails}</td>
           <td>${extraMeta.join(' • ') || '—'}</td>
-          <td style="text-align: right;">
-            <button type="button" class="row-copy-btn" onclick="navigator.clipboard.writeText('${host}'); this.textContent='✓'; setTimeout(()=>this.textContent='⎘', 1200);" title="Copy domain">⎘</button>
-          </td>
+          <td style="text-align: right;"></td>
         `;
+        const copyBtn = document.createElement('button');
+        copyBtn.type = 'button';
+        copyBtn.className = 'row-copy-btn';
+        copyBtn.title = 'Copy domain';
+        copyBtn.textContent = '⎘';
+        copyBtn.addEventListener('click', () => {
+          navigator.clipboard.writeText(host);
+          copyBtn.textContent = '✓';
+          setTimeout(() => { copyBtn.textContent = '⎘'; }, 1200);
+        });
+        tr.lastElementChild.appendChild(copyBtn);
         tbody.appendChild(tr);
       });
     }
@@ -3604,16 +3773,27 @@
         alert('No live domains to export.');
         return;
       }
-      const headers = ['subdomain', 'primary_ip', 'all_ips', 'cname', 'resolver', 'waf_provider'];
+      const headers = ['subdomain', 'primary_ip', 'all_ips', 'cname', 'resolver', 'waf_provider', 'status_code', 'title', 'response_time_ms', 'url'];
       const rows = [headers.join(',')];
       live.forEach(r => {
         const host = r.host || r.subdomain || '';
         const ip = r.primary_ip || (r.ips ? r.ips[0] : '') || r.ip || '';
         const allIps = (r.ips || []).join(';');
         const cname = r.cname || '';
-        const resolver = (r.resolver || '').replace(/,/g, ' ');
-        const waf = (r.waf_provider || '').replace(/,/g, ' ');
-        rows.push([host, ip, `"${allIps}"`, cname, resolver, waf].join(','));
+        const resolver = r.resolver || r.dns_resolver || '';
+        const waf = r.waf_provider || '';
+        rows.push([
+          csvSafeCell(host),
+          csvSafeCell(ip),
+          csvSafeCell(allIps),
+          csvSafeCell(cname),
+          csvSafeCell(resolver),
+          csvSafeCell(waf),
+          csvSafeCell(r.status_code || ''),
+          csvSafeCell(r.title || ''),
+          csvSafeCell(r.response_time_ms || ''),
+          csvSafeCell(r.url || ''),
+        ].join(','));
       });
       const blob = new Blob([rows.join('\n')], { type: 'text/csv;charset=utf-8' });
       const url = URL.createObjectURL(blob);
@@ -3721,13 +3901,13 @@
         const engines = (s.sources_used || []).join(', ');
 
         tr.innerHTML = `
-          <td><span style="font-family:var(--font-mono); font-size:12px; color:var(--muted);">${dateStr}</span></td>
-          <td><strong>${s.domain}</strong></td>
-          <td><span class="hud-target-text" style="font-size:13px;">${s.result_count}</span></td>
-          <td><span style="font-size:11.5px; color:var(--text-dim);">${engines || 'standard'}</span></td>
+          <td><span style="font-family:var(--font-mono); font-size:12px; color:var(--muted);">${escapeHtml(dateStr)}</span></td>
+          <td><strong>${escapeHtml(s.domain || '')}</strong></td>
+          <td><span class="hud-target-text" style="font-size:13px;">${escapeHtml(String(s.result_count ?? 0))}</span></td>
+          <td><span style="font-size:11.5px; color:var(--text-dim);">${escapeHtml(engines || 'standard')}</span></td>
           <td>
-            <a href="/api/results.html?job=${s.id}" class="action-btn" download style="font-size:11px; padding:4px 8px;" title="Export HTML Report">HTML</a>
-            <a href="/api/results.csv?job=${s.id}" class="action-btn" download style="font-size:11px; padding:4px 8px;">CSV</a>
+            <a href="/api/results.html?job=${encodeURIComponent(s.id || '')}" class="action-btn" download style="font-size:11px; padding:4px 8px;" title="Export HTML Report">HTML</a>
+            <a href="/api/results.csv?job=${encodeURIComponent(s.id || '')}" class="action-btn" download style="font-size:11px; padding:4px 8px;">CSV</a>
           </td>
         `;
         tbody.appendChild(tr);
@@ -3768,7 +3948,7 @@
           data.added.forEach(sub => {
             const row = document.createElement('div');
             row.className = 'diff-row diff-row-added';
-            row.innerHTML = `<span class="diff-sign">+</span> <span class="diff-name">${sub}</span>`;
+            row.innerHTML = `<span class="diff-sign">+</span> <span class="diff-name">${escapeHtml(sub)}</span>`;
             addedList.appendChild(row);
           });
         }
@@ -3782,7 +3962,7 @@
           data.removed.forEach(sub => {
             const row = document.createElement('div');
             row.className = 'diff-row diff-row-removed';
-            row.innerHTML = `<span class="diff-sign">-</span> <span class="diff-name">${sub}</span>`;
+            row.innerHTML = `<span class="diff-sign">-</span> <span class="diff-name">${escapeHtml(sub)}</span>`;
             removedList.appendChild(row);
           });
         }
@@ -3915,26 +4095,26 @@
           statusLabel = 'PORT CLOSED';
         }
 
-        const titleText = r.title ? r.title : `<span style="color:var(--muted); font-style:italic;">None</span>`;
+        const titleText = r.title ? escapeHtml(r.title) : `<span style="color:var(--muted); font-style:italic;">None</span>`;
         let serverText = `<span style="color:var(--muted); font-style:italic;">Hidden</span>`;
         if (r.waf_detected && r.waf_provider) {
           const btype = escapeHtml(r.waf_badge || 'waf');
           const evTitle = escapeHtml(r.waf_evidence || r.waf_provider);
           serverText = `<span class="badge badge-waf badge-waf-${btype}" title="${evTitle}">${escapeHtml(r.waf_provider)}</span>`;
         } else if (r.server && r.server !== '—') {
-          serverText = `<span style="font-size:12px; color:var(--text-dim);">${r.server}</span>`;
+          serverText = `<span style="font-size:12px; color:var(--text-dim);">${escapeHtml(r.server)}</span>`;
         }
-        const latencyText = r.response_time_ms ? `${r.response_time_ms} ms` : '-';
-        const targetUrl = r.url || `https://${r.host}`;
+        const latencyText = r.response_time_ms ? `${escapeHtml(String(r.response_time_ms))} ms` : '-';
+        const safeTargetUrl = escapeHtml(safeHttpUrl(r.url || `https://${r.host}`));
 
         tr.innerHTML = `
-          <td><strong style="font-family:var(--font-mono); font-size:13px;">${r.host}</strong></td>
-          <td><span class="badge ${badgeClass}">${statusLabel}</span></td>
-          <td style="max-width:260px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${r.title || ''}">${titleText}</td>
+          <td><strong style="font-family:var(--font-mono); font-size:13px;">${escapeHtml(r.host || '')}</strong></td>
+          <td><span class="badge ${badgeClass}">${escapeHtml(statusLabel)}</span></td>
+          <td style="max-width:260px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escapeHtml(r.title || '')}">${titleText}</td>
           <td>${serverText}</td>
           <td><span style="font-family:var(--font-mono); font-size:12px; color:var(--accent-cyan);">${latencyText}</span></td>
           <td>
-            ${r.status_code ? `<a href="${targetUrl}" target="_blank" rel="noopener noreferrer" class="action-btn" style="font-size:11px; padding:3px 8px;">Visit ↗</a>` : '-'}
+            ${r.status_code ? `<a href="${safeTargetUrl}" target="_blank" rel="noopener noreferrer" class="action-btn" style="font-size:11px; padding:3px 8px;">Visit ↗</a>` : '-'}
           </td>
         `;
         fragment.appendChild(tr);
@@ -4072,12 +4252,12 @@
         }
 
         tr.innerHTML = `
-          <td><strong style="font-family:var(--font-mono); font-size:13px;">${r.host}</strong></td>
-          <td><span style="font-family:var(--font-mono); font-size:12px; color:var(--accent-cyan);">${r.cname}</span></td>
-          <td><span class="badge badge-subfinder">${r.service}</span></td>
+          <td><strong style="font-family:var(--font-mono); font-size:13px;">${escapeHtml(r.host || '')}</strong></td>
+          <td><span style="font-family:var(--font-mono); font-size:12px; color:var(--accent-cyan);">${escapeHtml(r.cname || '')}</span></td>
+          <td><span class="badge badge-subfinder">${escapeHtml(r.service || '')}</span></td>
           <td>${statusBadge}</td>
-          <td style="font-size:12px; color:var(--text-dim); max-width:240px;">${r.evidence || '—'}</td>
-          <td style="font-size:12px; color:#94a3b8; max-width:260px;">${r.remediation || 'None'}</td>
+          <td style="font-size:12px; color:var(--text-dim); max-width:240px;">${escapeHtml(r.evidence || '—')}</td>
+          <td style="font-size:12px; color:#94a3b8; max-width:260px;">${escapeHtml(r.remediation || 'None')}</td>
         `;
         fragment.appendChild(tr);
       });
@@ -4191,11 +4371,11 @@
         permCandidates.forEach(c => {
           const tr = document.createElement('tr');
           tr.innerHTML = `
-            <td><strong style="font-family:var(--font-mono); font-size:13px; color:#ffffff;">${c.candidate}</strong></td>
+            <td><strong style="font-family:var(--font-mono); font-size:13px; color:#ffffff;">${escapeHtml(c.candidate || '')}</strong></td>
             <td><span class="badge badge-cached">Candidate (Dry Run)</span></td>
             <td><span style="color:var(--muted); font-size:12px;">Click 'Run Scan' to resolve</span></td>
             <td><span style="color:var(--muted); font-size:12px;">—</span></td>
-            <td><span class="badge badge-src" style="font-size:11px;">${c.rule}</span></td>
+            <td><span class="badge badge-src" style="font-size:11px;">${escapeHtml(c.rule || '')}</span></td>
           `;
           frag.appendChild(tr);
         });
@@ -4263,15 +4443,15 @@
       results.forEach(r => {
         const tr = document.createElement('tr');
         let statusBadge = r.alive ? '<span class="badge badge-dns-live">🟢 LIVE</span>' : '<span class="badge badge-dns-dead">🔴 DEAD</span>';
-        let ipsStr = r.ips && r.ips.length ? r.ips.slice(0, 3).map(ip => `<span class="badge badge-ip">${ip}</span>`).join(' ') : '<span style="color:var(--muted); font-size:12px;">None</span>';
-        let resolverStr = r.resolver && r.resolver !== 'None' ? `<span class="badge badge-hackertarget">${r.resolver}</span>` : '<span style="color:var(--muted); font-size:12px;">—</span>';
+        let ipsStr = r.ips && r.ips.length ? r.ips.slice(0, 3).map(ip => `<span class="badge badge-ip">${escapeHtml(ip)}</span>`).join(' ') : '<span style="color:var(--muted); font-size:12px;">None</span>';
+        let resolverStr = r.resolver && r.resolver !== 'None' ? `<span class="badge badge-hackertarget">${escapeHtml(r.resolver)}</span>` : '<span style="color:var(--muted); font-size:12px;">—</span>';
 
         tr.innerHTML = `
-          <td><strong style="font-family:var(--font-mono); font-size:13px; color:#ffffff;">${r.host}</strong></td>
+          <td><strong style="font-family:var(--font-mono); font-size:13px; color:#ffffff;">${escapeHtml(r.host || '')}</strong></td>
           <td>${statusBadge}</td>
           <td>${ipsStr}</td>
           <td>${resolverStr}</td>
-          <td><span class="badge badge-src" style="font-size:11px;">${r.rule}</span></td>
+          <td><span class="badge badge-src" style="font-size:11px;">${escapeHtml(r.rule || '')}</span></td>
         `;
         frag.appendChild(tr);
       });
@@ -4630,10 +4810,19 @@
             ${evidenceHtml}
           </td>
           <td style="font-size:11.5px; font-family:var(--font-mono);">${extraLines.join('') || '<span style="color:var(--muted);">—</span>'}</td>
-          <td>
-            <button type="button" class="row-copy-btn" onclick="navigator.clipboard.writeText('${escapeHtml(r.ip)}'); this.textContent='✓'; setTimeout(()=>this.textContent='⎘', 1200);" title="Copy IP">⎘</button>
-          </td>
+          <td></td>
         `;
+        const ipCopyBtn = document.createElement('button');
+        ipCopyBtn.type = 'button';
+        ipCopyBtn.className = 'row-copy-btn';
+        ipCopyBtn.title = 'Copy IP';
+        ipCopyBtn.textContent = '⎘';
+        ipCopyBtn.addEventListener('click', () => {
+          navigator.clipboard.writeText(String(r.ip || ''));
+          ipCopyBtn.textContent = '✓';
+          setTimeout(() => { ipCopyBtn.textContent = '⎘'; }, 1200);
+        });
+        tr.lastElementChild.appendChild(ipCopyBtn);
         tbody.appendChild(tr);
       });
     }
@@ -4657,15 +4846,19 @@
       const rows = [headers.join(',')];
       currentIpWafResults.forEach(r => {
         rows.push([
-          r.ip || '', r.version || '', r.mode || '', r.verdict || '',
-          `"${(r.waf_provider || '').replace(/"/g, '""')}"`,
-          `"${(r.network_provider || '').replace(/"/g, '""')}"`,
-          r.confidence || '', r.asn || '',
-          `"${(r.asn_org || '').replace(/"/g, '""')}"`,
-          `"${(r.rdap_org || '').replace(/"/g, '""')}"`,
+          csvSafeCell(r.ip || ''),
+          csvSafeCell(r.version || ''),
+          csvSafeCell(r.mode || ''),
+          csvSafeCell(r.verdict || ''),
+          csvSafeCell(r.waf_provider || ''),
+          csvSafeCell(r.network_provider || ''),
+          csvSafeCell(r.confidence || ''),
+          csvSafeCell(r.asn || ''),
+          csvSafeCell(r.asn_org || ''),
+          csvSafeCell(r.rdap_org || ''),
           r.is_confirmed_origin ? 'YES' : 'NO',
-          `"${(r.country_name || '').replace(/"/g, '""')}"`,
-          `"${(r.ptr_hostname || '').replace(/"/g, '""')}"`,
+          csvSafeCell(r.country_name || ''),
+          csvSafeCell(r.ptr_hostname || ''),
         ].join(','));
       });
       const blob = new Blob([rows.join('\n')], { type: 'text/csv;charset=utf-8' });

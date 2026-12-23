@@ -43,7 +43,9 @@ def _der_rdn(oid_bytes: bytes, value: str) -> bytes:
 def _build_synthetic_cert_der(issuer_org: str, issuer_cn: str, subject_org: str, subject_cn: str, san: str) -> bytes:
     issuer_name = _der_tlv(0x30, _der_rdn(b"\x55\x04\x0a", issuer_org) + _der_rdn(b"\x55\x04\x03", issuer_cn))
     subject_name = _der_tlv(0x30, _der_rdn(b"\x55\x04\x0a", subject_org) + _der_rdn(b"\x55\x04\x03", subject_cn))
-    san_ext = _der_tlv(0x30, _der_tlv(0x82, san.encode("ascii")))
+    general_names = _der_tlv(0x30, _der_tlv(0x82, san.encode("ascii")))
+    san_ext = _der_tlv(0x30, _der_tlv(0x06, b"\x55\x1d\x11") + _der_tlv(0x04, general_names))
+    exts = _der_tlv(0xA3, _der_tlv(0x30, san_ext))
     tbs = _der_tlv(
         0x30,
         _der_tlv(0xA0, _der_tlv(0x02, b"\x02"))
@@ -53,7 +55,7 @@ def _build_synthetic_cert_der(issuer_org: str, issuer_cn: str, subject_org: str,
         + _der_tlv(0x30, b"")
         + subject_name
         + _der_tlv(0x30, b"")
-        + san_ext,
+        + exts,
     )
     return _der_tlv(0x30, tbs + _der_tlv(0x30, b"") + _der_tlv(0x03, b"\x00"))
 
@@ -275,7 +277,7 @@ class TestWafUpgrades(unittest.TestCase):
             ({"x-qc-pop": "lhr-uk", "x-qc-cache": "hit"}, "", 200, "QUIC.cloud CDN / WAF"),
             ({"x-77-cache": "HIT", "server": "CDN77-Turbo"}, "", 200, "CDN77"),
             ({"x-cf1": "a", "x-cf2": "b"}, "", 200, "CacheFly CDN"),
-            ({"x-edge-location": "defr", "x-cache": "HIT"}, "", 200, "KeyCDN"),
+            ({"server": "keycdn-engine"}, "", 200, "KeyCDN"),
             ({"server": "QRATOR", "x-qrator-request-id": "q-1"}, "", 403, "Qrator WAF / DDoS"),
             ({"server": "StormWall", "x-stormwall": "block"}, "", 403, "StormWall WAF / DDoS"),
             ({"server": "nsfocus"}, "Blocked by NSFOCUS", 403, "NSFOCUS WAF"),

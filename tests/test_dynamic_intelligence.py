@@ -43,13 +43,18 @@ class TestIntelligenceValidation(unittest.TestCase):
     """Feed validation and sanity checking tests."""
 
     def test_valid_cidr_parsing(self):
-        net = validate_cidr_string("192.168.1.0/24")
+        net = validate_cidr_string("45.55.10.0/24")
         self.assertIsNotNone(net)
-        self.assertEqual(str(net), "192.168.1.0/24")
+        self.assertEqual(str(net), "45.55.10.0/24")
 
         net6 = validate_cidr_string("2606:4700::/32")
         self.assertIsNotNone(net6)
         self.assertEqual(str(net6), "2606:4700::/32")
+
+        # Non-global / catch-all prefixes must be rejected
+        self.assertIsNone(validate_cidr_string("192.168.1.0/24"))
+        self.assertIsNone(validate_cidr_string("10.0.0.0/8"))
+        self.assertIsNone(validate_cidr_string("0.0.0.0/0"))
 
     def test_invalid_cidr_rejection(self):
         self.assertIsNone(validate_cidr_string("not_a_cidr"))
@@ -58,12 +63,12 @@ class TestIntelligenceValidation(unittest.TestCase):
         self.assertIsNone(validate_cidr_string(None))
 
     def test_duplicate_and_invalid_filtering(self):
-        raw = ["10.0.0.0/8", "invalid_entry", "10.0.0.0/8", "192.168.0.0/16", "not_ip/32"]
+        raw = ["1.1.1.0/24", "invalid_entry", "1.1.1.0/24", "45.55.10.0/24", "10.0.0.0/8", "not_ip/32"]
         valid, rejected = sanitize_and_deduplicate_cidrs(raw)
         self.assertEqual(len(valid), 2)
-        self.assertIn("10.0.0.0/8", valid)
-        self.assertIn("192.168.0.0/16", valid)
-        self.assertEqual(len(rejected), 2)
+        self.assertIn("1.1.1.0/24", valid)
+        self.assertIn("45.55.10.0/24", valid)
+        self.assertEqual(len(rejected), 3)
 
     def test_catastrophic_drop_rejection(self):
         # Baseline was 30 CIDRs, incoming has only 2 CIDRs -> must reject
@@ -295,27 +300,27 @@ class TestOriginVerification(unittest.TestCase):
     def test_origin_verification_confirmed_high_confidence(self, mock_get):
         resp = Mock()
         resp.status_code = 200
-        resp.text = "<html><head><title>Target Application Portal</title></head></html>"
+        resp.iter_content.return_value = iter([b"<html><head><title>Target Application Portal</title></head></html>"])
         resp.headers = {"Server": "nginx"}
         mock_get.return_value = resp
 
         baseline = {"title": "Target Application Portal", "status_code": 200}
-        res = verify_single_origin_ip("198.51.100.1", "target.com", baseline=baseline)
+        res = verify_single_origin_ip("138.201.50.1", "target.com", baseline=baseline)
         self.assertTrue(res["is_confirmed_origin"])
         self.assertEqual(res["origin_state"], "confirmed")
         self.assertEqual(res["confidence"], "high")
-        self.assertIn("HTML Title exactly matches", res["evidence"])
+        self.assertIn("HTML Title matches", res["evidence"])
 
     @patch("enumerator.origin_verifier.requests.get")
     def test_origin_verification_default_page_rejected(self, mock_get):
         resp = Mock()
         resp.status_code = 200
-        resp.text = "<html><head><title>Apache2 Ubuntu Default Page: It works!</title></head></html>"
+        resp.iter_content.return_value = iter([b"<html><head><title>Apache2 Ubuntu Default Page: It works!</title></head></html>"])
         resp.headers = {"Server": "Apache/2.4"}
         mock_get.return_value = resp
 
         baseline = {"title": "Customer Portal", "status_code": 200}
-        res = verify_single_origin_ip("198.51.100.1", "target.com", baseline=baseline)
+        res = verify_single_origin_ip("138.201.50.1", "target.com", baseline=baseline)
         # Default page must NOT trigger origin confirmation!
         self.assertFalse(res["is_confirmed_origin"])
         self.assertIn(res["origin_state"], ("unconfirmed", "rejected_default_page"))
@@ -324,12 +329,12 @@ class TestOriginVerification(unittest.TestCase):
     def test_origin_verification_candidate_low_confidence(self, mock_get):
         resp = Mock()
         resp.status_code = 200
-        resp.text = "<html><head><title>Internal Node 404</title></head></html>"
+        resp.iter_content.return_value = iter([b"<html><head><title>Internal Node 404</title></head></html>"])
         resp.headers = {"Server": "CustomApp/1.0"}
         mock_get.return_value = resp
 
         baseline = {"title": "Target Application Portal", "status_code": 200}
-        res = verify_single_origin_ip("198.51.100.1", "target.com", baseline=baseline)
+        res = verify_single_origin_ip("138.201.50.1", "target.com", baseline=baseline)
         # Active server but title does not match baseline -> candidate origin (not confirmed)
         self.assertFalse(res["is_confirmed_origin"])
         self.assertEqual(res["origin_state"], "candidate")
@@ -357,7 +362,7 @@ class TestHttpProberIntegration(unittest.TestCase):
 
         mock_get.return_value = final_resp
 
-        res = _probe_single_host("target.com", timeout=1.0, known_ip="198.51.100.99")
+        res = _probe_single_host("target.com", timeout=1.0, known_ip="138.201.50.99")
         # Because redirect went to a third-party domain (login.microsoftonline.com),
         # Azure WAF should NOT be falsely attributed to target.com!
         self.assertFalse(res["waf_detected"])
@@ -450,9 +455,7 @@ class TestHttpProberIntegration(unittest.TestCase):
         from enumerator.intelligence.asn_rdap import GLOBAL_ASN_RDAP
 
         def _clear_global_asn():
-            with GLOBAL_ASN_RDAP._lock:
-                GLOBAL_ASN_RDAP._memory_cache.pop("193.0.14.129", None)
-                GLOBAL_ASN_RDAP._live_queried.discard("193.0.14.129")
+            GLOBAL_ASN_RDAP.invalidate_cache()
 
         _clear_global_asn()
         self.addCleanup(_clear_global_asn)
@@ -469,7 +472,7 @@ class TestHttpProberIntegration(unittest.TestCase):
         ])
         mock_get.return_value = resp
 
-        res = _probe_single_host("protected.example.com", timeout=1.0, known_ip="198.51.100.99")
+        res = _probe_single_host("protected.example.com", timeout=1.0, known_ip="138.201.50.99")
         self.assertTrue(res["waf_detected"])
         self.assertEqual(res["waf_provider"], "DataDome WAF")
         self.assertEqual(res["waf_badge"], "datadome")
@@ -570,8 +573,8 @@ class TestHttpProberIntegration(unittest.TestCase):
                     {"prefix": "107.154.0.0/16"},
                     {"prefix": "192.230.64.0/18"},
                     {"prefix": "45.60.0.0/16"},
-                    {"prefix": "203.0.113.200/24"},  # New BGP block added alongside baseline
-                    {"prefix": "203.0.113.99/32"},   # > /28 host route filtered out when broader exist
+                    {"prefix": "45.55.10.0/24"},   # New global BGP block
+                    {"prefix": "203.0.113.99/32"}, # Non-global / > /28 route filtered out
                 ]
             },
         }
@@ -579,8 +582,8 @@ class TestHttpProberIntegration(unittest.TestCase):
 
         res = updater.update_provider("Imperva WAF", force=True)
         self.assertEqual(res["status"], "updated")
-        self.assertGreaterEqual(res["total_cidrs"], 12)
-        self.assertIn("203.0.113.0/24", db.providers["Imperva WAF"].ipv4)
+        self.assertEqual(res["total_cidrs"], 8)
+        self.assertIn("45.55.10.0/24", db.providers["Imperva WAF"].ipv4)
         self.assertNotIn("203.0.113.99/32", db.providers["Imperva WAF"].ipv4)
 
     def test_bucketed_database_lpm_and_disk_hot_reload(self):
@@ -650,6 +653,7 @@ class TestHttpProberIntegration(unittest.TestCase):
             startup_refresh_cooldown_seconds=300,
         )
         db = IntelligenceDatabase(config=cfg)
+        db.providers["Cloudflare WAF"].last_checked = "2020-01-01T00:00:00+00:00"
         mock_session = Mock()
         cf_base_v4 = list(db.providers["Cloudflare WAF"].ipv4)
         cf_base_v6 = list(db.providers["Cloudflare WAF"].ipv6)
@@ -659,7 +663,7 @@ class TestHttpProberIntegration(unittest.TestCase):
                 resp = Mock(status_code=200, headers={"ETag": '"cf-start"'})
                 resp.json.return_value = {
                     "result": {
-                        "ipv4_cidrs": cf_base_v4[1:] + ["198.18.99.0/24"],
+                        "ipv4_cidrs": cf_base_v4[1:] + ["45.55.99.0/24"],
                         "ipv6_cidrs": cf_base_v6,
                     }
                 }

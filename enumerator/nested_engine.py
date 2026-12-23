@@ -99,6 +99,8 @@ def mine_nested_patterns(
         if not h or not isinstance(h, str):
             continue
         clean_host = h.strip().lower().rstrip('.')
+        if clean_host.startswith('*.'):
+            clean_host = clean_host[2:]
         known_hosts.add(clean_host)
         if not clean_host.endswith('.' + clean_root):
             continue
@@ -182,38 +184,29 @@ def mine_nested_patterns(
 def _check_single_anycast(cand: str, session: Any) -> bool:
     """
     Fast-Path Anycast DNS pre-filter for multi-level subdomain candidates.
-    Queries Tier-1 Anycast DoH (Google + Cloudflare fallback).
-    Returns True ONLY if an Answer record is present.
-    Returns False on confirmed NXDOMAIN (Status 3) or NODATA (Status 0 without Answer).
+    Checks A + AAAA; returns False on confirmed NXDOMAIN (Status 3) even if a dangling CNAME Answer is present.
     """
-    try:
-        # Tier-1 Anycast Endpoint 1: Google Public DNS
-        r = session.get(f"https://dns.google/resolve?name={cand}&type=A", timeout=1.5)
-        if r.status_code == 200:
+    for endpoint in ("https://dns.google/resolve", "https://cloudflare-dns.com/dns-query"):
+        try:
+            r = session.get(f"{endpoint}?name={cand}&type=A", timeout=1.5)
+            if r.status_code != 200:
+                continue
             d = r.json()
             st = d.get("Status")
-            answers = d.get("Answer", [])
-            if answers:
-                return True
-            if st == 3 or (st == 0 and not answers):  # Confirmed NXDOMAIN or NODATA
+            answers = d.get("Answer") or []
+            if st == 3:
                 return False
-    except Exception:
-        pass
-
-    try:
-        # Tier-1 Anycast Endpoint 2: Cloudflare 1.1.1.1 DoH Fallback
-        r = session.get(f"https://cloudflare-dns.com/dns-query?name={cand}&type=A", timeout=1.5)
-        if r.status_code == 200:
-            d = r.json()
-            st = d.get("Status")
-            answers = d.get("Answer", [])
-            if answers:
+            if any(a.get("type") in (1, 5) for a in answers):
                 return True
-            if st == 3 or (st == 0 and not answers):
+            if st == 0 and not answers:
+                r6 = session.get(f"{endpoint}?name={cand}&type=AAAA", timeout=1.5)
+                if r6.status_code == 200:
+                    d6 = r6.json()
+                    if any(a.get("type") == 28 for a in (d6.get("Answer") or [])):
+                        return True
                 return False
-    except Exception:
-        pass
-
+        except Exception:
+            continue
     return False
 
 
@@ -286,19 +279,39 @@ def discover_nested_subdomains(
     if log_cb:
         log_cb(f"[NESTED-FASTPATH] {len(surviving_candidates)} high-signal candidate(s) advancing to multi-resolver verification...")
 
+    # Check wildcard baseline per discovered top subzone (prevents K8s/multi-tenant wildcard floods)
+    subzone_wildcards: Dict[str, Dict[str, Any]] = {}
+    try:
+        from enumerator.wildcard_detector import detect_wildcard_dns, is_wildcard_false_positive
+        for sz in top_subzones[:5]:
+            subzone_wildcards[sz] = detect_wildcard_dns(sz, num_probes=2, timeout=1.2)
+    except Exception:
+        pass
+
     live_nested: Set[str] = set()
 
-    with ThreadPoolExecutor(max_workers=min(max_workers, max(1, len(surviving_candidates)))) as pool:
+    with ThreadPoolExecutor(max_workers=max(1, min(max_workers, 40, len(surviving_candidates)))) as pool:
         futures = {pool.submit(check_domain_multi_resolver, c, dns_resolver): c for c in surviving_candidates}
         for future in as_completed(futures):
             cand = futures[future]
             try:
                 res = future.result()
                 if res.get("status") == "resolved" and (res.get("ips") or res.get("cname")):
+                    ips = res.get("ips", [])
+                    cname = res.get("cname", "")
                     if wildcard_info and wildcard_info.get("is_wildcard"):
                         from enumerator.wildcard_detector import is_wildcard_false_positive
-                        if is_wildcard_false_positive(res.get("ips", []), res.get("cname", ""), wildcard_info):
+                        if is_wildcard_false_positive(ips, cname, wildcard_info):
                             continue
+                    # Also check matching subzone wildcard baseline
+                    skip_wc = False
+                    for sz, sz_wc in subzone_wildcards.items():
+                        if sz_wc.get("is_wildcard") and cand.endswith("." + sz):
+                            if is_wildcard_false_positive(ips, cname, sz_wc):
+                                skip_wc = True
+                                break
+                    if skip_wc:
+                        continue
                     live_nested.add(cand)
                     if log_cb:
                         resolver = res.get("resolver", "DNS")

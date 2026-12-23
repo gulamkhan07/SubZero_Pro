@@ -53,25 +53,24 @@ def generate_permutations(
 
     candidates: Dict[str, Tuple[str, str]] = {}  # candidate -> (rule, seed)
 
-    # Clean seeds and extract sub-prefixes
+    # Clean seeds and extract sub-prefixes (strip *. wildcards and never re-emit original seeds)
     clean_prefixes = set()
+    seed_set = set()
     for s in seeds:
+        if not isinstance(s, str):
+            continue
         s = s.strip().lower().rstrip('.')
-        if not s:
+        if s.startswith('*.'):
+            s = s[2:]
+        if not s or s == root:
             continue
-        if s == root:
-            continue
-        if s.endswith("." + root):
-            prefix = s[:-len("." + root)]
-        else:
-            prefix = s
-        
-        # Split multipart prefix e.g. api-dev, api.staging
+        seed_set.add(s if s.endswith("." + root) else f"{s}.{root}")
+        prefix = s[:-len("." + root)] if s.endswith("." + root) else s
         parts = re.split(r'[\.\-_]', prefix)
         for p in parts:
             if p and len(p) >= 2 and p.isalnum():
                 clean_prefixes.add(p)
-        if prefix and len(prefix) >= 2:
+        if prefix and len(prefix) >= 2 and not prefix.startswith('*'):
             clean_prefixes.add(prefix)
 
     # If no valid seed prefixes provided, seed with common base services
@@ -136,34 +135,26 @@ def generate_permutations(
                 break
 
     result = []
-    for cand, (rule, seed) in list(candidates.items())[:max_candidates]:
+    for cand, (rule, seed) in candidates.items():
+        if cand in seed_set:
+            continue
         result.append({
             "candidate": cand,
             "rule": rule,
             "seed": seed
         })
+        if len(result) >= max_candidates:
+            break
     return result
 
 
-def check_wildcard_for_root(domain: str) -> bool:
-    """Detects if root domain has a wildcard DNS record (*.domain.com).
-    Uses the robust multi-probe wildcard detector which avoids false positives
-    from ISP captive portals and search redirect DNS.
-    """
+def check_wildcard_for_root(domain: str) -> Dict[str, Any]:
+    """Detects wildcard DNS record (*.domain.com) and returns full wildcard_info dict."""
     try:
         from enumerator.wildcard_detector import detect_wildcard_dns
-        result = detect_wildcard_dns(domain, num_probes=2, timeout=1.5)
-        return result.get("is_wildcard", False)
+        return detect_wildcard_dns(domain, num_probes=2, timeout=1.5)
     except Exception:
-        # Fallback to simple socket probe if wildcard_detector is unavailable
-        probe = f"wildcard-perm-{uuid.uuid4().hex[:12]}.{domain}"
-        try:
-            socket.getaddrinfo(probe, None)
-            return True
-        except socket.gaierror:
-            return False
-        except Exception:
-            return False
+        return {"domain": domain, "is_wildcard": False, "wildcard_ips": [], "wildcard_cnames": []}
 
 
 def scan_permutations(
@@ -175,11 +166,16 @@ def scan_permutations(
     specific_resolver: Optional[str] = None
 ) -> Dict[str, Any]:
     """
-    Generates and actively scans permutations with concurrent multi-resolver verification.
+    Generates and actively scans permutations with concurrent multi-resolver verification
+    and wildcard catch-all filtering.
     """
+    from enumerator.wildcard_detector import is_wildcard_false_positive
+
     t0 = time.time()
     domain = root_domain.strip().lower().rstrip('.')
-    is_wildcard = check_wildcard_for_root(domain)
+    wc_raw = check_wildcard_for_root(domain)
+    wc_info = wc_raw if isinstance(wc_raw, dict) else {"is_wildcard": bool(wc_raw), "wildcard_ips": [], "wildcard_cnames": []}
+    is_wildcard = bool(wc_info.get("is_wildcard", False))
 
     candidates = generate_permutations(domain, seeds, custom_words=custom_words, max_candidates=max_candidates)
     total_candidates = len(candidates)
@@ -201,18 +197,24 @@ def scan_permutations(
     def _resolve_candidate(item):
         host = item["candidate"]
         res = check_domain_multi_resolver(host, specific_resolver=specific_resolver, timeout=1.5)
+        ips = res.get("ips", [])
+        cname = res.get("cname", "")
+        is_fp = is_wildcard_false_positive(ips, cname, wc_info) if is_wildcard else False
+        alive = bool(res.get("alive", False)) and not is_fp
         return {
             "host": host,
             "rule": item["rule"],
             "seed": item["seed"],
-            "alive": res.get("alive", False),
-            "status": res.get("status", "unresolved"),
+            "alive": alive,
+            "status": "wildcard-catchall" if is_fp else res.get("status", "unresolved"),
             "resolver": res.get("resolver", "None"),
-            "ips": res.get("ips", []),
-            "summary": res.get("summary", "")
+            "ips": ips,
+            "cname": cname,
+            "summary": res.get("summary", ""),
         }
 
-    with ThreadPoolExecutor(max_workers=min(max_workers, total_candidates)) as executor:
+    workers = max(1, min(int(max_workers or 30), 50, total_candidates))
+    with ThreadPoolExecutor(max_workers=workers) as executor:
         futures = [executor.submit(_resolve_candidate, item) for item in candidates]
         for f in as_completed(futures):
             try:

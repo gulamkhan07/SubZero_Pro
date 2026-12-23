@@ -25,6 +25,8 @@
   --primary-text: #000000;
   --primary-hover: #e5e5e5;
   --primary-glow: rgba(255, 255, 255, 0.15);
+  --accent-cyan: #38bdf8;
+  --accent-emerald: #34d399;
 
   /* Grayscale Status Presets */
   --status-live-bg: #ffffff;
@@ -948,9 +950,13 @@ button:hover .btn-arrow {
 }
 
 .status.idle .dot { background: var(--muted); }
+.status.loading .dot,
 .status.running .dot { background: #ffffff; box-shadow: 0 0 8px rgba(255,255,255,0.8); animation: pulse-dot-mono 1.5s infinite; }
-.status.completed .dot { background: #ffffff; }
-.status.error .dot { background: #555555; }
+.status.success .dot,
+.status.completed .dot { background: #34d399; }
+.status.error .dot { background: #ef4444; }
+
+#batch-live-search { padding-left: 14px; }
 
 /* ==========================================================================
    RESULTS DASHBOARD & LIST VIEW

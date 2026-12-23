@@ -1,12 +1,16 @@
 """
 Feed validation and sanity checking for downloaded provider datasets.
-Prevents corrupted, truncated, or catastrophic drops from replacing trusted data.
+Prevents corrupted, truncated, overly broad, private, or catastrophic drops from replacing trusted data.
 """
 import ipaddress
 import logging
-from typing import List, Optional, Set, Tuple
+from typing import List, Optional, Set, Tuple, Union
 
 logger = logging.getLogger("subzero.intel.validation")
+
+_MIN_V4_PREFIXLEN = 8
+_MIN_V6_PREFIXLEN = 16
+_BLOCKED_CGNAT = ipaddress.ip_network("100.64.0.0/10")
 
 
 class FeedValidationError(Exception):
@@ -14,16 +18,29 @@ class FeedValidationError(Exception):
     pass
 
 
-def validate_cidr_string(cidr_str: str) -> Optional[ipaddress.IPv4Network | ipaddress.IPv6Network]:
-    """Validates and parses a CIDR string. Returns ipaddress network or None if invalid."""
+def validate_cidr_string(cidr_str: str) -> Optional[Union[ipaddress.IPv4Network, ipaddress.IPv6Network]]:
+    """
+    Validates and parses a CIDR string.
+    Rejects 0.0.0.0/0, ::/0, overly broad supernets (IPv4 < /8, IPv6 < /16),
+    and non-global/private/reserved/CGNAT networks.
+    """
     if not cidr_str or not isinstance(cidr_str, str):
         return None
     cleaned = cidr_str.strip()
     try:
-        # strict=False allows host bits set (e.g. 1.2.3.4/24 -> 1.2.3.0/24)
-        return ipaddress.ip_network(cleaned, strict=False)
+        net = ipaddress.ip_network(cleaned, strict=False)
     except (ValueError, TypeError):
         return None
+
+    if net.version == 4 and net.prefixlen < _MIN_V4_PREFIXLEN:
+        return None
+    if net.version == 6 and net.prefixlen < _MIN_V6_PREFIXLEN:
+        return None
+    if not net.is_global:
+        return None
+    if net.version == 4 and net.overlaps(_BLOCKED_CGNAT):
+        return None
+    return net
 
 
 def sanitize_and_deduplicate_cidrs(raw_cidrs: List[str]) -> Tuple[List[str], List[str]]:
@@ -59,39 +76,37 @@ def validate_dataset_change(
 ) -> Tuple[bool, str]:
     """
     Validates the change between previous known-good CIDRs and the new dataset.
-    Detects catastrophic drops (e.g., 30 down to 2) and unreasonable spikes.
-    Allows one-time expansion when migrating from small bundled baseline seeds to full feeds.
-    Returns (is_valid, reason).
+    Detects catastrophic drops (for prev_count >= 2) and unreasonable spikes.
+    Uses a higher (but bounded) growth cap during one-time baseline -> official migrations.
     """
     if not new_cidrs and not allow_empty:
         return False, f"Feed for {provider_name} returned 0 valid CIDRs."
 
     if not previous_cidrs:
-        # First time ingestion or no prior baseline
         return True, "Initial baseline accepted."
 
     prev_count = len(previous_cidrs)
     new_count = len(new_cidrs)
 
-    # Catastrophic drop detection
-    # Example: If prev was 30 and new is 2, new_count < prev_count * 0.5 -> reject
-    if prev_count >= 5 and new_count < int(prev_count * max_drop_ratio):
+    # Catastrophic drop detection (exact float comparison, applies for prev_count >= 2)
+    if prev_count >= 2 and new_count < prev_count * max_drop_ratio:
         msg = (
             f"Suspicious catastrophic drop for {provider_name}: "
             f"previous={prev_count} CIDRs, new={new_count} CIDRs (below {int(max_drop_ratio * 100)}% threshold). "
             f"Rejecting new dataset and preserving Last-Known-Good."
         )
-        logger.warning(f"[INTEL] {msg}")
+        logger.warning("[INTEL] %s", msg)
         return False, msg
 
-    # Unreasonable massive explosion detection (skip ceiling during baseline -> official feed migration)
-    if prev_count >= 5 and not is_baseline_migration and new_count > int(prev_count * max_growth_multiplier):
+    # Unreasonable expansion detection (higher bounded ceiling on baseline migration)
+    effective_multiplier = max(max_growth_multiplier, 500.0) if is_baseline_migration else max_growth_multiplier
+    if prev_count >= 5 and new_count > prev_count * effective_multiplier:
         msg = (
             f"Suspicious catastrophic expansion for {provider_name}: "
-            f"previous={prev_count} CIDRs, new={new_count} CIDRs (> {int(max_growth_multiplier)}x). "
+            f"previous={prev_count} CIDRs, new={new_count} CIDRs (> {int(effective_multiplier)}x). "
             f"Flagging dataset as suspicious."
         )
-        logger.warning(f"[INTEL] {msg}")
+        logger.warning("[INTEL] %s", msg)
         return False, msg
 
     return True, f"Dataset validated successfully ({prev_count} -> {new_count} CIDRs)."

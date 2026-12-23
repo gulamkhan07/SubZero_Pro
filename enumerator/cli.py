@@ -13,7 +13,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import List, Set, Dict, Any
+from typing import List, Set, Dict, Any, Optional
 
 from enumerator.providers import (
     DEFAULT_PROVIDER_ORDER,
@@ -129,14 +129,16 @@ PROVIDER_META = {
     'urlscan': {'type': 'API / HTTP', 'speed': 'High', 'desc': 'URLScan.io historical scan records'},
     'anubis': {'type': 'API / JSON', 'speed': 'High', 'desc': 'Anubis public subdomain database'},
     'threatminer': {'type': 'API / HTTP', 'speed': 'Medium', 'desc': 'ThreatMiner threat intelligence indicator search'},
+    'commoncrawl': {'type': 'Archive / CDX', 'speed': 'Medium', 'desc': 'CommonCrawl web archive CDX passive miner'},
+    'wayback': {'type': 'Archive / CDX', 'speed': 'Medium', 'desc': 'Internet Archive Wayback Machine CDX miner'},
 }
 
 
 def list_sources_table():
     print(f"\n{Colors.BOLD}{Colors.CYAN}SubZero — Available Reconnaissance Sources:{Colors.RESET}\n")
-    print(f"{'Source':<16} {'Type':<22} {'Speed':<10} {'Status':<14} {'Description'}")
-    print("-" * 90)
-    for name in DEFAULT_PROVIDER_ORDER:
+    print(f"{'Source':<18} {'Type':<22} {'Speed':<10} {'Status':<14} {'Description'}")
+    print("-" * 92)
+    for name in tuple(DEFAULT_PROVIDER_ORDER) + tuple(EXTRA_PROVIDER_ORDER):
         meta = PROVIDER_META.get(name, {'type': 'Provider', 'speed': 'Medium', 'desc': ''})
         if 'Binary' in meta['type']:
             bin_name = 'subfinder' if 'subfinder' in name else 'amass'
@@ -145,7 +147,7 @@ def list_sources_table():
         else:
             status = f"{Colors.GREEN}Ready (HTTP){Colors.RESET}"
 
-        print(f"{name:<16} {meta['type']:<22} {meta['speed']:<10} {status:<23} {meta['desc']}")
+        print(f"{name:<18} {meta['type']:<22} {meta['speed']:<10} {status:<23} {meta['desc']}")
     print()
 
 
@@ -342,7 +344,10 @@ def run_cli_scan(
                 futures = {pool.submit(check_domain_multi_resolver, host, selected_resolver): host for host in hosts_to_resolve}
                 for future in as_completed(futures):
                     host = futures[future]
-                    dns_records[host] = future.result()
+                    try:
+                        dns_records[host] = future.result()
+                    except Exception as exc:
+                        dns_records[host] = {'status': 'error', 'alive': False, 'ips': [], 'cname': '', 'summary': str(exc)}
 
     # Direct TLS SAN Certificate Scraping (if requested)
     if tls_san and dns_records:
@@ -360,13 +365,20 @@ def run_cli_scan(
                         with ThreadPoolExecutor(max_workers=min(40, len(new_tls))) as pool:
                             fut_map = {pool.submit(check_domain_multi_resolver, s, selected_resolver): s for s in new_tls}
                             for f in as_completed(fut_map):
-                                dns_records[fut_map[f]] = f.result()
+                                h = fut_map[f]
+                                try:
+                                    dns_records[h] = f.result()
+                                except Exception as exc:
+                                    dns_records[h] = {'status': 'error', 'alive': False, 'ips': [], 'cname': '', 'summary': str(exc)}
             except Exception as exc:
                 errors.append(f"tls_san: {exc}")
 
-    # Reverse DNS (PTR) Subnet Sweeper (if requested)
+    # Reverse DNS (PTR) Subnet Sweeper (if requested — skip CDN IPs when classified)
     if ptr_sweep and dns_records:
         candidate_ips = list(dict.fromkeys(ip for rec in dns_records.values() for ip in rec.get('ips', []) if ip))
+        if ip_intel and candidate_ips:
+            origin_only = [ip for ip in candidate_ips if not classify_ips([ip]).get('is_cdn')]
+            candidate_ips = origin_only
         if candidate_ips:
             log_info("Sweeping /24 subnets via Reverse DNS (PTR)...", silent)
             try:
@@ -380,7 +392,11 @@ def run_cli_scan(
                         with ThreadPoolExecutor(max_workers=min(8, len(new_ptrs))) as pool:
                             fut_map = {pool.submit(check_domain_multi_resolver, s, selected_resolver): s for s in new_ptrs}
                             for f in as_completed(fut_map):
-                                dns_records[fut_map[f]] = f.result()
+                                h = fut_map[f]
+                                try:
+                                    dns_records[h] = f.result()
+                                except Exception as exc:
+                                    dns_records[h] = {'status': 'error', 'alive': False, 'ips': [], 'cname': '', 'summary': str(exc)}
             except Exception as exc:
                 errors.append(f"ptr_sweep: {exc}")
 
@@ -401,7 +417,11 @@ def run_cli_scan(
                         with ThreadPoolExecutor(max_workers=min(12, len(new_shodan))) as pool:
                             fut_map = {pool.submit(check_domain_multi_resolver, s, selected_resolver): s for s in new_shodan}
                             for f in as_completed(fut_map):
-                                dns_records[fut_map[f]] = f.result()
+                                h = fut_map[f]
+                                try:
+                                    dns_records[h] = f.result()
+                                except Exception as exc:
+                                    dns_records[h] = {'status': 'error', 'alive': False, 'ips': [], 'cname': '', 'summary': str(exc)}
             except Exception as exc:
                 errors.append(f"shodan_free: {exc}")
 
@@ -413,7 +433,7 @@ def run_cli_scan(
                 domain,
                 list(found_by.keys()),
                 max_candidates=1000,
-                max_workers=60,
+                max_workers=40,
                 dns_resolver=selected_resolver,
                 log_cb=(lambda m: log_info(m, silent)) if verbose else None,
                 wildcard_info=wc_info
@@ -427,7 +447,11 @@ def run_cli_scan(
                     with ThreadPoolExecutor(max_workers=min(40, len(new_nested))) as pool:
                         fut_map = {pool.submit(check_domain_multi_resolver, s, selected_resolver): s for s in new_nested}
                         for f in as_completed(fut_map):
-                            dns_records[fut_map[f]] = f.result()
+                            h = fut_map[f]
+                            try:
+                                dns_records[h] = f.result()
+                            except Exception as exc:
+                                dns_records[h] = {'status': 'error', 'alive': False, 'ips': [], 'cname': '', 'summary': str(exc)}
         except Exception as exc:
             errors.append(f"nested_engine: {exc}")
 
@@ -481,7 +505,10 @@ def run_cli_scan(
             item['ips'] = ips
             item['cname'] = cname
             if wildcard:
-                item['is_wildcard_catchall'] = is_wildcard_false_positive(ips, cname, wc_info)
+                is_wc_fp = is_wildcard_false_positive(ips, cname, wc_info)
+                item['is_wildcard_catchall'] = is_wc_fp
+                if is_wc_fp:
+                    item['dns_status'] = 'wildcard-catchall'
             if ip_intel and (ips or cname):
                 intel = classify_ips(ips, cname=cname)
                 item['ip_intel'] = intel
@@ -529,6 +556,7 @@ def run_cli_scan(
         'cname_audits': cname_results,
         'axfr_audit': axfr_data,
         'dns_waf_intel': dns_waf_data,
+        'wildcard_dns': wc_info,
     }
 
 
@@ -543,9 +571,11 @@ def write_outputs(
     shodan_json_path: str = None,
     only_resolved: bool = False,
 ):
+    from enumerator.net_safety import csv_safe_cell
+
     results = scan_data.get('results', [])
     if only_resolved:
-        results = [r for r in results if r.get('dns_status') == 'resolved']
+        results = [r for r in results if r.get('dns_status') == 'resolved' and not r.get('is_wildcard_catchall')]
 
     # Text output
     if txt_path:
@@ -567,28 +597,34 @@ def write_outputs(
             'errors': scan_data.get('errors', []),
             'cname_audits': scan_data.get('cname_audits', []),
             'axfr_audit': scan_data.get('axfr_audit', {}),
+            'dns_waf_intel': scan_data.get('dns_waf_intel', {}),
+            'wildcard_dns': scan_data.get('wildcard_dns', {}),
         }
         with open(json_path, 'w', encoding='utf-8') as f:
             json.dump(export_payload, f, indent=2)
 
-    # CSV output
+    # CSV output (formula-injection safe)
     if csv_path:
         with open(csv_path, 'w', encoding='utf-8', newline='') as f:
             writer = csv.writer(f)
             writer.writerow([
                 'Subdomain', 'Sources', 'DNS Status', 'IP Addresses',
-                'WAF / CDN Provider', 'HTTP Status', 'HTTP Title', 'HTTP Server'
+                'WAF / CDN Provider', 'HTTP Status', 'HTTP Title', 'HTTP Server',
+                'CNAME', 'Country', 'Confirmed Origin'
             ])
             for r in results:
                 writer.writerow([
-                    r.get('subdomain', ''),
-                    '; '.join(r.get('sources', [])),
-                    r.get('dns_status', 'not-checked'),
-                    '; '.join(r.get('ips', [])),
-                    r.get('waf_provider', ''),
-                    r.get('http_status', ''),
-                    r.get('http_title', ''),
-                    r.get('http_server', ''),
+                    csv_safe_cell(r.get('subdomain', '')),
+                    csv_safe_cell('; '.join(r.get('sources', []))),
+                    csv_safe_cell(r.get('dns_status', 'not-checked')),
+                    csv_safe_cell('; '.join(r.get('ips', []))),
+                    csv_safe_cell(r.get('waf_provider', '')),
+                    csv_safe_cell(r.get('http_status', '')),
+                    csv_safe_cell(r.get('http_title', '')),
+                    csv_safe_cell(r.get('http_server', '')),
+                    csv_safe_cell(r.get('cname', '')),
+                    csv_safe_cell(r.get('country_code', '')),
+                    'YES' if r.get('is_confirmed_origin') else 'NO',
                 ])
 
     # Shodan 1:1 Schema JSON output
@@ -1086,8 +1122,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     if args.no_color or not sys.stdout.isatty():
-        if args.no_color:
-            Colors.disable()
+        Colors.disable()
 
     # Network pre-flight check
     if args.check_network:
@@ -1280,7 +1315,15 @@ def main(argv=None):
 
     print_banner(silent=args.silent)
 
-    # Execute recon for each target
+    # Execute recon for each target (suffix output filenames per target in multi-domain -dL mode)
+    multi_target = len(targets) > 1
+    def _scoped_out(base_path: Optional[str], tgt: str) -> Optional[str]:
+        if not base_path or not multi_target:
+            return base_path
+        p = Path(base_path)
+        safe_tgt = tgt.replace('/', '_').replace('\\', '_').replace(':', '_')
+        return str(p.with_name(f"{p.stem}_{safe_tgt}{p.suffix}"))
+
     for target in targets:
         scan_data = run_cli_scan(
             domain=target,
@@ -1312,31 +1355,35 @@ def main(argv=None):
         # Output subdomains to stdout
         results = scan_data.get('results', [])
         if args.only_resolved:
-            results = [r for r in results if r.get('dns_status') == 'resolved']
+            results = [r for r in results if r.get('dns_status') == 'resolved' and not r.get('is_wildcard_catchall')]
 
         for item in results:
             print(item['subdomain'])
             sys.stdout.flush()
 
-        # Write requested output files
-        if args.output or args.json or args.csv or getattr(args, 'shodan_json', None):
+        # Write requested output files (per-domain when -dL has multiple targets)
+        out_txt = _scoped_out(args.output, target)
+        out_json = _scoped_out(args.json, target)
+        out_csv = _scoped_out(args.csv, target)
+        out_shodan = _scoped_out(getattr(args, 'shodan_json', None), target)
+        if out_txt or out_json or out_csv or out_shodan:
             write_outputs(
                 scan_data=scan_data,
-                txt_path=args.output,
-                json_path=args.json,
-                csv_path=args.csv,
-                shodan_json_path=getattr(args, 'shodan_json', None),
-                only_resolved=args.only_resolved
+                txt_path=out_txt,
+                json_path=out_json,
+                csv_path=out_csv,
+                shodan_json_path=out_shodan,
+                only_resolved=args.only_resolved,
             )
             if not args.silent:
-                if args.output:
-                    log_success(f"Plaintext results exported to: {args.output}", args.silent)
-                if args.json:
-                    log_success(f"JSON results exported to: {args.json}", args.silent)
-                if args.csv:
-                    log_success(f"CSV results exported to: {args.csv}", args.silent)
-                if getattr(args, 'shodan_json', None):
-                    log_success(f"Shodan 1:1 Schema JSON exported to: {args.shodan_json}", args.silent)
+                if out_txt:
+                    log_success(f"Plaintext results exported to: {out_txt}", args.silent)
+                if out_json:
+                    log_success(f"JSON results exported to: {out_json}", args.silent)
+                if out_csv:
+                    log_success(f"CSV results exported to: {out_csv}", args.silent)
+                if out_shodan:
+                    log_success(f"Shodan 1:1 Schema JSON exported to: {out_shodan}", args.silent)
 
         if not args.silent:
             display_terminal_summary(scan_data, only_resolved=args.only_resolved)

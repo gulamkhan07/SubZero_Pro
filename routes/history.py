@@ -27,9 +27,20 @@ def api_domain_history(domain: str):
 
 @history_bp.get('/api/history/diff')
 def api_history_diff():
-    old_id = request.args.get('old', '') or request.args.get('scan_a', '')
-    new_id = request.args.get('new', '') or request.args.get('scan_b', '')
+    old_id = (
+        request.args.get('old', '')
+        or request.args.get('scan_a', '')
+        or request.args.get('old_id', '')
+    ).strip()
+    new_id = (
+        request.args.get('new', '')
+        or request.args.get('scan_b', '')
+        or request.args.get('new_id', '')
+    ).strip()
     if not old_id or not new_id:
         return jsonify(error='Specify both old and new scan IDs to compare.'), 400
     diff = compute_diff(old_id, new_id)
+    if isinstance(diff, dict) and diff.get('error'):
+        code = 404 if 'not found' in str(diff['error']).lower() else 400
+        return jsonify(diff), code
     return jsonify(diff)

@@ -1,18 +1,19 @@
 """
 SubZero Multi-Domain Batch Queue Blueprint.
-Handles batch initialization, status polling, cancellation, subdomains export, and live verification.
+Handles batch initialization, status polling, exact-job cancellation, subdomains export, and live verification.
 """
 __author__ = "SubZero Community"
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import copy
 import sys
-from typing import Any, Dict, List
+import threading
+import time
 import uuid
 
 from flask import Blueprint, jsonify, request
 
-from services.job_manager import JOBS, JOBS_LOCK, PROJECT_META
+from services.job_manager import JOBS, JOBS_LOCK, PROJECT_META, _ensure_cleanup_thread
 from services.batch_manager import (
     BATCH_JOBS,
     BATCH_LOCK,
@@ -20,6 +21,7 @@ from services.batch_manager import (
     _run_batch,
     _get_or_restore_batch,
 )
+from enumerator.net_safety import safe_float, safe_int, validate_strict_hostname
 from enumerator.normalizer import valid_domain
 from enumerator.http_prober import probe_hosts
 from enumerator.dns_resolver import check_domain_multi_resolver
@@ -30,16 +32,21 @@ batch_bp = Blueprint('batch', __name__)
 
 @batch_bp.post('/api/batch/start')
 def batch_start():
+    _ensure_cleanup_thread()
     data = request.get_json(silent=True) or {}
     raw_domains = data.get('domains') or []
     if isinstance(raw_domains, str):
         raw_domains = [d.strip() for d in raw_domains.replace(',', '\n').splitlines() if d.strip()]
+    if not isinstance(raw_domains, list):
+        return jsonify(error='domains must be a list or newline-separated string.'), 400
 
     valid_targets = []
     for d in raw_domains:
-        d = d.strip().lower().rstrip('.')
-        if valid_domain(d) and d not in valid_targets:
-            valid_targets.append(d)
+        if not isinstance(d, str):
+            continue
+        clean_d = d.strip().lower().rstrip('.')
+        if valid_domain(clean_d) and clean_d not in valid_targets:
+            valid_targets.append(clean_d)
 
     if not valid_targets:
         return jsonify(error='Provide at least one valid root domain (e.g. example.com).'), 400
@@ -54,18 +61,21 @@ def batch_start():
         'total_targets': len(valid_targets),
         'current_index': 0,
         'current_target': None,
+        'current_job_id': None,
         'status': 'queued',
         'progress': f'Queued {len(valid_targets)} targets',
         'cancelled': False,
         'targets': {},
-        'developed_by': PROJECT_META['developed_by']
+        'created_at': time.time(),
+        'developed_by': PROJECT_META['developed_by'],
     }
     with BATCH_LOCK:
         BATCH_JOBS[batch_id] = batch
+        snapshot = copy.deepcopy(batch)
 
     executor = getattr(sys.modules.get('app'), 'BATCH_EXECUTOR', BATCH_EXECUTOR)
     executor.submit(_run_batch, batch_id, valid_targets, data)
-    return jsonify(batch), 202
+    return jsonify(snapshot), 202
 
 
 @batch_bp.get('/api/batch/<batch_id>')
@@ -75,7 +85,6 @@ def batch_status(batch_id: str):
         return jsonify(error='Batch job not found.'), 404
 
     with BATCH_LOCK:
-        total_found = sum(t.get('count', 0) for t in batch.get('targets', {}).values())
         domains_list = []
         for d in batch['domains']:
             tgt = batch.get('targets', {}).get(d)
@@ -86,12 +95,12 @@ def batch_status(batch_id: str):
                     with JOBS_LOCK:
                         live_job = JOBS.get(tgt.get('job_id'))
                         if live_job:
-                            live_count = len(live_job.get('results', [])) or live_job.get('live_count', 0)
+                            live_count = len(live_job.get('results', [])) or live_job.get('discovered_count', live_job.get('live_count', 0))
                 domains_list.append({
                     'domain': d,
                     'status': tgt_status,
                     'subdomain_count': live_count,
-                    'job_id': tgt.get('job_id')
+                    'job_id': tgt.get('job_id'),
                 })
             elif d == batch.get('current_target'):
                 live_cnt = 0
@@ -100,26 +109,23 @@ def batch_status(batch_id: str):
                     with JOBS_LOCK:
                         live_job = JOBS.get(c_jid)
                         if live_job:
-                            live_cnt = len(live_job.get('results', [])) or live_job.get('live_count', 0)
+                            live_cnt = len(live_job.get('results', [])) or live_job.get('discovered_count', live_job.get('live_count', 0))
                 domains_list.append({
                     'domain': d,
                     'status': 'scanning',
                     'subdomain_count': live_cnt,
-                    'job_id': c_jid
+                    'job_id': c_jid,
                 })
             else:
                 domains_list.append({
                     'domain': d,
                     'status': 'queued',
                     'subdomain_count': 0,
-                    'job_id': None
+                    'job_id': None,
                 })
 
         total_found = sum(d_item.get('subdomain_count', 0) for d_item in domains_list)
-        actual_completed = sum(
-            1 for d_item in domains_list
-            if d_item.get('status') == 'completed'
-        )
+        actual_completed = sum(1 for d_item in domains_list if d_item.get('status') == 'completed')
 
         resp = copy.deepcopy(batch)
         resp['batch_id'] = batch.get('id', batch_id)
@@ -139,15 +145,19 @@ def batch_cancel(batch_id: str):
             return jsonify(error='Batch job not found.'), 404
         batch['cancelled'] = True
         batch['status'] = 'cancelled'
-        current_target = batch.get('current_target')
+        batch['progress'] = 'Batch cancellation requested.'
+        current_job_id = batch.get('current_job_id')
         batch_snapshot = copy.deepcopy(batch)
 
-    if current_target:
+    # Cancel strictly the batch's own active sub-job (never an unrelated job sharing the domain)
+    if current_job_id:
         with JOBS_LOCK:
-            for jid, job in JOBS.items():
-                if job.get('domain') == current_target and job.get('status') not in ('completed', 'cancelled'):
-                    job.update(cancelled=True, status='cancelled', progress='Cancelled via batch cancel.')
-                    break
+            job = JOBS.get(current_job_id)
+            if job and job.get('status') not in ('completed', 'cancelled', 'failed'):
+                job.update(cancelled=True, status='cancelled', progress='Cancelled via batch cancel.')
+                ev = job.get('cancel_event')
+                if isinstance(ev, threading.Event):
+                    ev.set()
     return jsonify(batch_snapshot)
 
 
@@ -191,9 +201,9 @@ def batch_subdomains(batch_id: str):
                 all_hosts.add(sub)
                 per_target[domain].append(sub)
                 dns_status = item.get('dns', 'not-checked')
-                if dns_status == 'resolved':
+                if dns_status == 'resolved' and not item.get('is_wildcard_catchall'):
                     live_hosts.add(sub)
-                elif dns_status == 'unresolved':
+                elif dns_status in ('unresolved', 'wildcard-catchall', 'error'):
                     dead_hosts.add(sub)
                 if sub not in seen_details:
                     seen_details.add(sub)
@@ -212,7 +222,7 @@ def batch_subdomains(batch_id: str):
         'live_subdomains': sorted_live,
         'dead_subdomains': sorted_dead,
         'per_target': per_target,
-        'details': details
+        'details': details,
     })
 
 
@@ -222,34 +232,42 @@ def batch_live_check():
     raw_hosts = data.get('hosts') or data.get('subdomains') or []
     if isinstance(raw_hosts, str):
         raw_hosts = [h.strip() for h in raw_hosts.replace(',', '\n').splitlines() if h.strip()]
+    if not isinstance(raw_hosts, list):
+        return jsonify(error='hosts must be a list or newline-separated string.'), 400
 
     hosts = []
     seen = set()
     for h in raw_hosts:
         if isinstance(h, str):
-            clean_h = h.strip().lower().rstrip('.')
+            clean_h = validate_strict_hostname(h, allow_ip=True)
             if clean_h and clean_h not in seen:
                 seen.add(clean_h)
                 hosts.append(clean_h)
+                if len(hosts) >= 1000:
+                    break
 
-    hosts = hosts[:1000]
     if not hosts:
-        return jsonify(error='Provide at least one subdomain to check for live status.'), 400
+        return jsonify(error='Provide at least one valid hostname to check for live status.'), 400
 
     mode = str(data.get('mode') or 'dns').strip().lower()
     resolver = str(data.get('resolver') or data.get('dns_resolver') or 'all').strip().lower()
-    timeout = float(data.get('timeout', 1.8))
-    concurrency = min(int(data.get('concurrency', 40)), 60)
+    timeout, ok_t = safe_float(data.get('timeout'), 1.8, 0.5, 15.0)
+    concurrency, ok_c = safe_int(data.get('concurrency'), 40, 1, 60)
+    if not (ok_t and ok_c):
+        return jsonify(error='Invalid timeout or concurrency parameter.'), 400
 
     if mode == 'http':
         probe_fn = getattr(sys.modules.get('app'), 'probe_hosts', probe_hosts)
-        rate_limit = data.get('rate_limit') or data.get('probe_rate')
-        probe_kwargs = {'max_workers': concurrency, 'timeout': timeout, 'specific_resolver': resolver}
-        if rate_limit:
-            try:
-                probe_kwargs['rate_limit'] = float(rate_limit)
-            except (ValueError, TypeError):
-                pass
+        rate_raw = data.get('rate_limit') or data.get('probe_rate')
+        rate_limit, ok_r = safe_float(rate_raw, 15.0, 0.0, 100.0) if rate_raw is not None else (15.0, True)
+        if not ok_r:
+            rate_limit = 15.0
+        probe_kwargs = {
+            'max_workers': min(concurrency, 20),
+            'timeout': timeout,
+            'specific_resolver': resolver,
+            'rate_limit': rate_limit if rate_limit > 0 else None,
+        }
         probed = probe_fn(hosts, **probe_kwargs)
         live_results = []
         dead_results = []
@@ -258,8 +276,10 @@ def batch_live_check():
             ip = p.get('ip')
             if ip:
                 unique_ips.add(ip)
-            is_live = bool(p.get('alive') or (p.get('status_code') and p.get('status_code') > 0) or p.get('dns_status') == 'resolved')
+            # In HTTP mode, only actual HTTP responses (alive/status_code > 0) count as HTTP-live
+            is_live = bool(p.get('alive') or (p.get('status_code') and p.get('status_code') > 0))
             p['is_live'] = is_live
+            p.setdefault('resolver', p.get('dns_resolver', ''))
             if is_live:
                 live_results.append(p)
             else:
@@ -274,7 +294,7 @@ def batch_live_check():
             'unique_ips': sorted(unique_ips),
             'live_hosts': [p['host'] for p in live_results],
             'dead_hosts': [p['host'] for p in dead_results],
-            'results': live_results + dead_results
+            'results': live_results + dead_results,
         })
 
     # Default Mode: Fast Multi-Resolver DNS verification
@@ -300,7 +320,7 @@ def batch_live_check():
                     'resolver': None,
                     'ips': [],
                     'cname': '',
-                    'summary': f'Lookup exception: {ex}'
+                    'summary': f'Lookup exception: {ex}',
                 }
 
             is_live = bool(dns_info.get('status') == 'resolved' or dns_info.get('alive'))
@@ -312,22 +332,21 @@ def batch_live_check():
                 unique_ips.add(ip)
 
             intel = classify_ips(ips, cname=cname) if ips or cname else {}
-            waf_label = intel.get('waf_provider', '')
-            badge_type = intel.get('badge_type', '')
-
             item = {
                 'host': host,
                 'subdomain': host,
                 'alive': is_live,
+                'is_live': is_live,
                 'status': 'resolved' if is_live else 'unresolved',
                 'ips': ips,
                 'primary_ip': ips[0] if ips else '',
                 'cname': cname,
                 'resolver': res_label,
+                'dns_resolver': res_label,
                 'summary': dns_info.get('summary', ''),
-                'waf_provider': waf_label,
-                'waf_badge': badge_type,
-                'is_cdn': intel.get('is_cdn', False)
+                'waf_provider': intel.get('waf_provider', ''),
+                'waf_badge': intel.get('badge_type', ''),
+                'is_cdn': intel.get('is_cdn', False),
             }
             results.append(item)
             if is_live:
@@ -349,5 +368,5 @@ def batch_live_check():
         'unique_ips': sorted(unique_ips),
         'live_hosts': live_hosts,
         'dead_hosts': dead_hosts,
-        'results': results
+        'results': results,
     })

@@ -411,7 +411,7 @@
       </div>
 
       <div class="table-container">
-        <table id="results-table">
+        <table id="results-table" data-report-filename="{{ domain }}_report.csv">
           <thead>
             <tr>
               <th style="width: 50px;">#</th>
@@ -494,6 +494,11 @@
       document.getElementById('visible-count').textContent = visible;
     }
 
+    function csvSafeCell(val) {
+      const s = String(val ?? '');
+      return /^[=+\-@\t\r]/.test(s) ? "'" + s : s;
+    }
+
     function exportReportCSV() {
       const rows = document.querySelectorAll('#results-table tr');
       const csvData = [];
@@ -502,6 +507,7 @@
         const cells = Array.from(tr.querySelectorAll('th, td'));
         const rowData = cells.map(td => {
           let text = td.innerText.replace(/(\r\n|\n|\r)/gm, ' ').replace(/\s+/g, ' ').trim();
+          text = csvSafeCell(text);
           return `"${text.replace(/"/g, '""')}"`;
         });
         csvData.push(rowData.join(','));
@@ -510,7 +516,9 @@
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `{{ domain }}_report.csv`;
+      const tableEl = document.getElementById('results-table');
+      const rawName = (tableEl && tableEl.dataset.reportFilename) || 'subzero_report.csv';
+      a.download = rawName.replace(/[^A-Za-z0-9._-]+/g, '_');
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);

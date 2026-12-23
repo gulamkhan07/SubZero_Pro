@@ -6,6 +6,7 @@ __author__ = "SubZero Community"
 
 from flask import Blueprint, jsonify, request
 
+from enumerator.normalizer import valid_domain
 from services.job_manager import PROJECT_META
 
 graph_bp = Blueprint('graph', __name__)
@@ -28,12 +29,21 @@ def _categorize_subdomain(sub: str, root: str) -> str:
 @graph_bp.post('/api/graph/data')
 def api_graph_data():
     data = request.get_json(silent=True) or {}
-    domain = (data.get('domain') or 'target.com').strip().lower()
+    domain = (data.get('domain') or '').strip().lower().rstrip('.') if isinstance(data.get('domain'), str) else ''
+    if not domain or not valid_domain(domain):
+        return jsonify(error='Provide a valid root domain (e.g. example.com).'), 400
+
     subdomains = data.get('subdomains') or []
     if isinstance(subdomains, str):
         subdomains = [s.strip() for s in subdomains.replace(',', '\n').splitlines() if s.strip()]
+    if not isinstance(subdomains, list):
+        return jsonify(error='subdomains must be a list or newline-separated string.'), 400
 
-    unique_subs = sorted(set(s.strip().lower() for s in subdomains if s.strip()))[:300]
+    unique_subs = sorted({
+        s.strip().lower().rstrip('.')
+        for s in subdomains
+        if isinstance(s, str) and s.strip()
+    })[:300]
 
     nodes = [
         {
@@ -43,7 +53,7 @@ def api_graph_data():
             'category': 'root',
             'type': 'root',
             'val': 24,
-            'color': '#00f2fe'
+            'color': '#00f2fe',
         }
     ]
     links = []
@@ -54,7 +64,7 @@ def api_graph_data():
         'dev': '#c084fc',
         'auth': '#fbbf24',
         'web': '#34d399',
-        'infra': '#94a3b8'
+        'infra': '#94a3b8',
     }
 
     for sub in unique_subs:
@@ -72,11 +82,11 @@ def api_graph_data():
             'full_name': sub,
             'category': cat,
             'val': 9,
-            'color': category_colors.get(cat, '#94a3b8')
+            'color': category_colors.get(cat, '#94a3b8'),
         })
         links.append({
             'source': domain,
-            'target': sub
+            'target': sub,
         })
 
     return jsonify({
@@ -85,5 +95,5 @@ def api_graph_data():
         'total_nodes': len(nodes),
         'category_counts': category_counts,
         'nodes': nodes,
-        'links': links
+        'links': links,
     })

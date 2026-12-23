@@ -127,7 +127,7 @@ class TestDownloadFilter(unittest.TestCase):
         resp = self.client.get(f"/api/results.txt?job={self.job_id}&status=live")
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.mimetype, "text/plain")
-        self.assertIn("filename=example.com_live_subdomains.txt", resp.headers.get("Content-Disposition", ""))
+        self.assertIn('filename="example.com_live_subdomains.txt"', resp.headers.get("Content-Disposition", ""))
 
         text = resp.get_data(as_text=True)
         self.assertIn("api.example.com", text)
@@ -141,7 +141,7 @@ class TestDownloadFilter(unittest.TestCase):
         resp = self.client.get(f"/api/results.txt?job={self.job_id}&status=dead")
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.mimetype, "text/plain")
-        self.assertIn("filename=example.com_dead_subdomains.txt", resp.headers.get("Content-Disposition", ""))
+        self.assertIn('filename="example.com_dead_subdomains.txt"', resp.headers.get("Content-Disposition", ""))
 
         text = resp.get_data(as_text=True)
         self.assertNotIn("api.example.com", text)
@@ -154,7 +154,7 @@ class TestDownloadFilter(unittest.TestCase):
         """GET /api/results.txt?status=all downloads ALL subdomains."""
         resp = self.client.get(f"/api/results.txt?job={self.job_id}&status=all")
         self.assertEqual(resp.status_code, 200)
-        self.assertIn("filename=example.com_subdomains.txt", resp.headers.get("Content-Disposition", ""))
+        self.assertIn('filename="example.com_subdomains.txt"', resp.headers.get("Content-Disposition", ""))
 
         text = resp.get_data(as_text=True)
         self.assertIn("api.example.com", text)
@@ -168,7 +168,7 @@ class TestDownloadFilter(unittest.TestCase):
         # Live
         resp_live = self.client.get(f"/api/results.csv?job={self.job_id}&status=live")
         self.assertEqual(resp_live.status_code, 200)
-        self.assertIn("filename=example.com_live_subdomains.csv", resp_live.headers.get("Content-Disposition", ""))
+        self.assertIn('filename="example.com_live_subdomains.csv"', resp_live.headers.get("Content-Disposition", ""))
         csv_live = resp_live.get_data(as_text=True)
         self.assertIn("api.example.com", csv_live)
         self.assertIn("mail.example.com", csv_live)
@@ -178,7 +178,7 @@ class TestDownloadFilter(unittest.TestCase):
         # Dead
         resp_dead = self.client.get(f"/api/results.csv?job={self.job_id}&status=dead")
         self.assertEqual(resp_dead.status_code, 200)
-        self.assertIn("filename=example.com_dead_subdomains.csv", resp_dead.headers.get("Content-Disposition", ""))
+        self.assertIn('filename="example.com_dead_subdomains.csv"', resp_dead.headers.get("Content-Disposition", ""))
         csv_dead = resp_dead.get_data(as_text=True)
         self.assertNotIn("api.example.com", csv_dead)
         self.assertNotIn("mail.example.com", csv_dead)
@@ -227,7 +227,7 @@ class TestDownloadFilter(unittest.TestCase):
         self.assertIn("api.example.com", html)
         self.assertIn("mail.example.com", html)
         self.assertNotIn("old-dev.example.com", html)
-        self.assertIn("filename=example.com_live_recon_report.html", resp.headers.get("Content-Disposition", ""))
+        self.assertIn('filename="example.com_live_recon_report.html"', resp.headers.get("Content-Disposition", ""))
 
 
 if __name__ == '__main__':

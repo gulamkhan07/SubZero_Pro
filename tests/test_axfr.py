@@ -31,7 +31,7 @@ class TestAXFRAuditor(unittest.TestCase):
         ns_rec.target = "ns1.example.com."
         mock_resolver.resolve.side_effect = [
             [ns_rec],            # NS query
-            [Mock(address="198.51.100.1")]  # A record for ns1.example.com
+            [Mock(address="138.201.50.1")]  # A record for ns1.example.com
         ]
 
         # Mock zone transfer payload
@@ -62,19 +62,21 @@ class TestAXFRAuditor(unittest.TestCase):
         ns_rec.target = "ns1.example.com."
         mock_resolver.resolve.side_effect = [
             [ns_rec],
-            [Mock(address="198.51.100.1")]
+            [Mock(address="138.201.50.1")]
         ]
 
-        # Simulate TransferFailed exception (standard secure behavior)
-        mock_xfr.side_effect = Exception("TransferFailed: REFUSED")
+        # Simulate genuine DNS FormError/REFUSED exception (standard secure behavior)
+        import dns.exception
+        mock_xfr.side_effect = dns.exception.FormError("REFUSED")
 
         res = check_zone_transfer("example.com", timeout=1.0)
         self.assertFalse(res['is_vulnerable'])
         self.assertEqual(res['vulnerable_nameservers'], [])
         self.assertEqual(res['subdomains'], [])
+        self.assertEqual(res['error_count'], 0)
         self.assertIn("rejected", res['evidence'].lower())
 
-    @patch('app.check_zone_transfer')
+    @patch('routes.audit.check_zone_transfer')
     def test_api_audit_axfr_endpoint(self, mock_check):
         mock_check.return_value = {
             'developed_by': 'SubZero Community',

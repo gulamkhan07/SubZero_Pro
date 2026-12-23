@@ -1,16 +1,15 @@
 """
 Dynamic Intelligence Updater & Feed Adapters.
-Refreshes provider network ranges using official machine-readable feeds.
-Maintains ETag, Last-Modified, versioning, change detection, and Last-Known-Good fallback.
+Refreshes provider network ranges using official machine-readable feeds with TLS verification.
+Maintains ETag, versioning, change detection, atomic batched persistence, and LKG fallback.
 """
 import datetime
 import ipaddress
 import logging
 import re
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import requests
-import urllib3
 
 from enumerator.intelligence.config import GLOBAL_CONFIG, IntelligenceConfig
 from enumerator.intelligence.database import GLOBAL_DATABASE, IntelligenceDatabase
@@ -25,9 +24,7 @@ from enumerator.intelligence.validation import (
     validate_dataset_change,
 )
 
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 logger = logging.getLogger("subzero.intel.updater")
-
 
 _AZURE_SERVICETAG_LINK_RE = re.compile(
     r"https://download\.microsoft\.com/download/[^\"'\s<>]+?ServiceTags_Public_\d+\.json",
@@ -35,9 +32,23 @@ _AZURE_SERVICETAG_LINK_RE = re.compile(
 )
 
 
+def _parse_iso_utc(raw: str) -> Optional[datetime.datetime]:
+    """Parses ISO-8601 timestamp safely, normalizing naive timestamps to UTC."""
+    if not raw:
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt.astimezone(datetime.timezone.utc)
+    except (ValueError, TypeError):
+        return None
+
+
 class IntelligenceUpdater:
     """
     Manages downloading, validating, and updating provider network intelligence.
+    Always verifies TLS certificates for authoritative intelligence feeds.
     """
 
     def __init__(
@@ -55,6 +66,23 @@ class IntelligenceUpdater:
                 "https": self.config.proxy_url,
             }
 
+    def _mark_existing_status(
+        self,
+        existing_dataset: Optional[ProviderDataset],
+        status: str,
+        *,
+        last_checked: Optional[str] = None,
+        last_diff: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        if not existing_dataset:
+            return
+        with self.db._lock:
+            existing_dataset.status = status
+            if last_checked:
+                existing_dataset.last_checked = last_checked
+            if last_diff is not None:
+                existing_dataset.last_diff = last_diff
+
     def _commit_dataset(
         self,
         provider_name: str,
@@ -65,26 +93,34 @@ class IntelligenceUpdater:
         new_version: Optional[str],
         etag: Optional[str],
         resp_source: str = "official",
+        *,
+        status_override: str = "healthy",
+        defer_save: bool = False,
     ) -> Dict[str, Any]:
         """Validates, diffs, persists, and indexes refreshed CIDR lists for a provider."""
         now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
         if not raw_cidrs:
             msg = f"Downloaded content for {provider_name} contained no CIDRs. Provider dataset rejected."
-            logger.warning(f"[INTEL] {msg}")
-            if existing_dataset:
-                existing_dataset.status = "stale"
-                existing_dataset.last_checked = now_iso
-                existing_dataset.last_diff = {"checked_at": now_iso, "status": "rejected", "reason": msg}
+            logger.warning("[INTEL] %s", msg)
+            self._mark_existing_status(
+                existing_dataset,
+                "stale",
+                last_checked=now_iso,
+                last_diff={"checked_at": now_iso, "status": "rejected", "reason": msg},
+            )
+            if not defer_save:
+                self.db.save_to_cache()
             return {"status": "rejected", "provider": provider_name, "error": "empty_or_invalid_feed", "message": msg}
 
         valid_cidrs, rejected = sanitize_and_deduplicate_cidrs(raw_cidrs)
         if rejected:
-            logger.debug(f"[INTEL] {provider_name}: rejected {len(rejected)} invalid CIDRs: {rejected[:3]}")
+            logger.debug("[INTEL] %s: rejected %d invalid/non-global CIDRs: %s", provider_name, len(rejected), rejected[:3])
 
         prev_all = (existing_dataset.ipv4 + existing_dataset.ipv6) if existing_dataset else []
+        # One-time baseline migration only applies when leaving bundled baseline seeds
         is_baseline = bool(
             existing_dataset
-            and existing_dataset.source in ("baseline", "last_known_good_baseline", "vendor_source", "asn_bgp")
+            and existing_dataset.source in ("baseline", "last_known_good_baseline")
         )
         is_valid, reason = validate_dataset_change(
             provider_name,
@@ -95,11 +131,15 @@ class IntelligenceUpdater:
 
         if not is_valid:
             msg = f"Dataset change rejected for {provider_name}: {reason}"
-            logger.warning(f"[INTEL] Provider dataset rejected. {msg}")
-            if existing_dataset:
-                existing_dataset.status = "stale"
-                existing_dataset.last_checked = now_iso
-                existing_dataset.last_diff = {"checked_at": now_iso, "status": "rejected", "reason": reason}
+            logger.warning("[INTEL] Provider dataset rejected. %s", msg)
+            self._mark_existing_status(
+                existing_dataset,
+                "stale",
+                last_checked=now_iso,
+                last_diff={"checked_at": now_iso, "status": "rejected", "reason": reason},
+            )
+            if not defer_save:
+                self.db.save_to_cache()
             return {"status": "rejected", "provider": provider_name, "reason": reason, "message": msg}
 
         new_v4 = []
@@ -149,22 +189,23 @@ class IntelligenceUpdater:
             source=resp_source,
             source_url=url,
             last_checked=now_iso,
-            last_changed=now_iso if (added or removed or not existing_dataset) else (existing_dataset.last_changed if existing_dataset else now_iso),
+            last_changed=now_iso if (added or removed or not existing_dataset) else existing_dataset.last_changed,
             etag=etag,
             version=new_version or (existing_dataset.version if existing_dataset else "1.0"),
-            status="healthy",
+            status=status_override,
             provenance=provenance,
             last_diff=last_diff,
         )
 
         self.db.update_provider_dataset(updated_dataset)
         self.db.invalidate_cache()
-        self.db.save_to_cache()
+        if not defer_save:
+            self.db.save_to_cache()
 
         if added or removed:
-            logger.info(f"[INTEL] {provider_name} updated: +{len(added)} / -{len(removed)} CIDRs.")
+            logger.info("[INTEL] %s updated: +%d / -%d CIDRs.", provider_name, len(added), len(removed))
         else:
-            logger.info(f"[INTEL] {provider_name} unchanged.")
+            logger.info("[INTEL] %s unchanged.", provider_name)
 
         return {
             "status": "updated",
@@ -181,12 +222,16 @@ class IntelligenceUpdater:
 
     def _fetch_ripestat_bgp_prefixes(
         self, provider_name: str, meta, headers: Dict[str, str]
-    ) -> Tuple[Optional[List[str]], str, Optional[str], Optional[str]]:
-        """Fetches announced BGP prefixes from RIPEstat zero-key API for dedicated-ASN providers."""
+    ) -> Tuple[Optional[List[str]], str, Optional[str], Optional[str], bool]:
+        """
+        Fetches announced BGP prefixes from RIPEstat zero-key API for dedicated-ASN providers.
+        Returns (prefixes, url, version, err_msg, all_asns_succeeded).
+        """
         all_prefixes: List[str] = []
         filtered_prefixes: List[str] = []
         primary_url = f"https://stat.ripe.net/data/announced-prefixes/data.json?resource=AS{meta.asns[0]}"
-        any_success = False
+        succeeded = 0
+        failed_asns: List[int] = []
         last_err = ""
 
         for asn in meta.asns:
@@ -196,23 +241,26 @@ class IntelligenceUpdater:
                     asn_url,
                     headers=headers,
                     timeout=self.config.request_timeout,
-                    verify=False,
+                    verify=True,
                 )
             except Exception as exc:
                 last_err = str(exc)
+                failed_asns.append(asn)
                 continue
 
             if resp.status_code != 200:
                 last_err = f"HTTP {resp.status_code}"
+                failed_asns.append(asn)
                 continue
 
             try:
                 data = resp.json()
             except Exception as exc:
                 last_err = f"JSON parse error: {exc}"
+                failed_asns.append(asn)
                 continue
 
-            any_success = True
+            succeeded += 1
             entries = (data.get("data") or {}).get("prefixes") or []
             for item in entries:
                 if not isinstance(item, dict):
@@ -229,28 +277,35 @@ class IntelligenceUpdater:
                 except Exception:
                     continue
 
-        if not any_success:
-            return None, primary_url, None, last_err or "RIPEstat request failed"
+        if succeeded == 0:
+            return None, primary_url, None, last_err or "RIPEstat request failed", False
 
+        all_ok = (len(failed_asns) == 0)
+        if not all_ok:
+            last_err = f"Partial ASN failure (failed: {failed_asns}; {last_err})"
         chosen = filtered_prefixes if filtered_prefixes else all_prefixes
         version = datetime.datetime.now(datetime.timezone.utc).strftime("bgp-%Y%m%d")
-        return chosen, primary_url, version, None
+        return chosen, primary_url, version, (None if all_ok else last_err), all_ok
 
-    def _get_baseline_cidrs(self, provider_name: str) -> List[str]:
-        """Returns bundled baseline seed CIDRs for a provider to preserve secondary-ASN ranges during BGP sync."""
-        lkg_path = self.db._get_lkg_file_path()
-        if not lkg_path.exists():
-            return []
+    def _fetch_bunnycdn_ipv6(self, headers: Dict[str, str], timeout: float) -> List[str]:
+        """Fetches BunnyCDN IPv6 edge server list when available."""
         try:
-            import json
-            with open(lkg_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            pdata = (data.get("providers") or {}).get(provider_name) or {}
-            return list(pdata.get("ipv4", [])) + list(pdata.get("ipv6", []))
-        except Exception:
-            return []
+            resp = self.session.get(
+                "https://bunnycdn.com/api/system/edgeserverlist/IPv6",
+                headers=headers,
+                timeout=timeout,
+                verify=True,
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                if isinstance(data, list):
+                    return [str(x) for x in data if isinstance(x, str)]
+                return [ln.strip() for ln in resp.text.splitlines() if ln.strip() and not ln.startswith("#")]
+        except Exception as exc:
+            logger.debug("[INTEL] BunnyCDN IPv6 fetch skipped: %s", exc)
+        return []
 
-    def update_provider(self, provider_name: str, force: bool = False) -> Dict[str, Any]:
+    def update_provider(self, provider_name: str, force: bool = False, *, _defer_save: bool = False) -> Dict[str, Any]:
         """
         Refreshes a specific provider's ranges from its authoritative HTTP feed or RIPEstat BGP ASNs.
         Returns a summary dictionary of the update result including +added / -removed diffs.
@@ -277,19 +332,17 @@ class IntelligenceUpdater:
 
         # Check freshness unless force=True
         if not force and existing_dataset and existing_dataset.last_checked:
-            try:
-                last_dt = datetime.datetime.fromisoformat(existing_dataset.last_checked)
+            last_dt = _parse_iso_utc(existing_dataset.last_checked)
+            if last_dt is not None:
                 age_hours = (datetime.datetime.now(datetime.timezone.utc) - last_dt).total_seconds() / 3600.0
                 if age_hours < meta.refresh_interval_hours:
-                    logger.debug(f"[INTEL] {provider_name} feed is fresh ({round(age_hours, 1)}h old), skipping.")
+                    logger.debug("[INTEL] %s feed is fresh (%.1fh old), skipping.", provider_name, age_hours)
                     return {
                         "status": "cached",
                         "provider": provider_name,
                         "age_hours": age_hours,
                         "message": "Feed is still fresh within configured interval.",
                     }
-            except Exception:
-                pass
 
         is_service_tag = (meta.strategy == DynamicSourceType.SERVICE_TAG)
         headers = {
@@ -309,52 +362,80 @@ class IntelligenceUpdater:
         req_timeout = max(float(self.config.request_timeout), 15.0) if is_service_tag else self.config.request_timeout
 
         if use_bgp_sync:
-            logger.info(f"[INTEL] {provider_name} BGP prefixes checked via RIPEstat AS{meta.asns}")
-            raw_cidrs, bgp_url, bgp_ver, err_msg = self._fetch_ripestat_bgp_prefixes(provider_name, meta, headers)
+            logger.info("[INTEL] %s BGP prefixes checked via RIPEstat AS%s", provider_name, meta.asns)
+            raw_cidrs, bgp_url, bgp_ver, err_msg, all_asns_ok = self._fetch_ripestat_bgp_prefixes(provider_name, meta, headers)
             if raw_cidrs is None or (not raw_cidrs and existing_dataset):
                 reason = err_msg or "RIPEstat returned 0 announced prefixes"
                 msg = f"RIPEstat BGP fetch fallback for {provider_name} ({reason}). Preserving existing dataset."
-                logger.warning(f"[INTEL] {msg}")
-                if existing_dataset:
-                    existing_dataset.status = "stale"
+                logger.warning("[INTEL] %s", msg)
+                self._mark_existing_status(existing_dataset, "stale")
+                if not _defer_save:
+                    self.db.save_to_cache()
                 return {"status": "stale_fallback", "provider": provider_name, "error": reason, "message": msg}
-            # Merge bundled baseline seed CIDRs so vendor subnets on secondary/legacy ASNs are preserved
-            baseline_cidrs = self._get_baseline_cidrs(provider_name)
-            merged_cidrs = list(dict.fromkeys(baseline_cidrs + raw_cidrs))
+
+            if not all_asns_ok:
+                # Never overwrite a multi-ASN provider's complete dataset with a partial ASN failure
+                msg = f"Partial RIPEstat failure for {provider_name} ({err_msg}). Preserving existing dataset."
+                logger.warning("[INTEL] %s", msg)
+                self._mark_existing_status(existing_dataset, "stale")
+                if not _defer_save:
+                    self.db.save_to_cache()
+                return {"status": "stale_fallback", "provider": provider_name, "error": err_msg, "message": msg}
+
+            # Authoritative full-ASN sync succeeded: replace cleanly instead of pinning stale/wrong LKG seeds
             return self._commit_dataset(
                 provider_name,
                 meta,
                 existing_dataset,
                 bgp_url,
-                merged_cidrs,
+                raw_cidrs,
                 bgp_ver,
                 None,
                 resp_source="official",
+                defer_save=_defer_save,
             )
 
         is_service_tag_portal = (is_service_tag and "confirmation.aspx" in url)
         if existing_dataset and existing_dataset.etag and not is_service_tag_portal:
             headers["If-None-Match"] = existing_dataset.etag
 
-        logger.info(f"[INTEL] {provider_name} feed checked: {url}")
+        logger.info("[INTEL] %s feed checked: %s", provider_name, url)
         try:
             resp = self.session.get(
                 url,
                 headers=headers,
                 timeout=req_timeout,
-                verify=False,
+                verify=True,
             )
         except Exception as exc:
             msg = f"Network failure fetching {provider_name} ({exc}). Using last-known-good dataset."
-            logger.warning(f"[INTEL] {msg}")
-            if existing_dataset:
-                existing_dataset.status = "stale"
+            logger.warning("[INTEL] %s", msg)
+            self._mark_existing_status(existing_dataset, "stale")
+            if not _defer_save:
+                self.db.save_to_cache()
             return {"status": "stale_fallback", "provider": provider_name, "error": str(exc), "message": msg}
 
         # Dynamic Microsoft ServiceTags discovery when source_url points to confirmation portal
-        if is_service_tag and resp.status_code == 200:
-            resolved_url = self._resolve_azure_servicetags_url(resp)
-            if resolved_url:
+        if is_service_tag_portal and resp.status_code == 200:
+            raw_hdrs = getattr(resp, "headers", None) or {}
+            ct = str(raw_hdrs.get("Content-Type") or raw_hdrs.get("content-type") or "").lower()
+            raw_txt = getattr(resp, "text", None)
+            is_already_json = ("application/json" in ct) or (isinstance(raw_txt, str) and raw_txt.lstrip().startswith("{"))
+            if not is_already_json and not isinstance(raw_txt, str):
+                try:
+                    probe_json = resp.json()
+                    is_already_json = isinstance(probe_json, dict) and "values" in probe_json
+                except Exception:
+                    is_already_json = False
+            if not is_already_json:
+                resolved_url = self._resolve_azure_servicetags_url(resp)
+                if not resolved_url:
+                    msg = f"Could not resolve ServiceTags JSON URL from Microsoft portal for {provider_name}."
+                    logger.warning("[INTEL] %s", msg)
+                    self._mark_existing_status(existing_dataset, "stale")
+                    if not _defer_save:
+                        self.db.save_to_cache()
+                    return {"status": "stale_fallback", "provider": provider_name, "error": "portal_link_missing", "message": msg}
                 url = resolved_url
                 json_headers = dict(headers)
                 if existing_dataset and existing_dataset.etag:
@@ -364,33 +445,36 @@ class IntelligenceUpdater:
                         url,
                         headers=json_headers,
                         timeout=req_timeout,
-                        verify=False,
+                        verify=True,
                     )
                 except Exception as exc:
                     msg = f"Network failure fetching {provider_name} JSON ({exc}). Using last-known-good dataset."
-                    logger.warning(f"[INTEL] {msg}")
-                    if existing_dataset:
-                        existing_dataset.status = "stale"
+                    logger.warning("[INTEL] %s", msg)
+                    self._mark_existing_status(existing_dataset, "stale")
+                    if not _defer_save:
+                        self.db.save_to_cache()
                     return {"status": "stale_fallback", "provider": provider_name, "error": str(exc), "message": msg}
 
         # HTTP 304 Not Modified
         if resp.status_code == 304:
             now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
-            if existing_dataset:
-                existing_dataset.last_checked = now_iso
-                existing_dataset.status = "healthy"
-            logger.info(f"[INTEL] {provider_name} unchanged (HTTP 304).")
+            self._mark_existing_status(existing_dataset, "healthy", last_checked=now_iso)
+            if not _defer_save:
+                self.db.save_to_cache()
+            logger.info("[INTEL] %s unchanged (HTTP 304).", provider_name)
             return {"status": "unchanged", "provider": provider_name, "message": "Content not modified (ETag)."}
 
         if resp.status_code != 200:
             msg = f"HTTP {resp.status_code} received from {url}. Preserving last-known-good dataset."
-            logger.warning(f"[INTEL] {msg}")
-            if existing_dataset:
-                existing_dataset.status = "stale"
+            logger.warning("[INTEL] %s", msg)
+            self._mark_existing_status(existing_dataset, "stale")
+            if not _defer_save:
+                self.db.save_to_cache()
             return {"status": "stale_fallback", "provider": provider_name, "error": f"HTTP {resp.status_code}", "message": msg}
 
-        # Parse downloaded content
         raw_cidrs, new_version = self._parse_feed_response(provider_name, meta.strategy, resp)
+        if provider_name == "BunnyCDN":
+            raw_cidrs.extend(self._fetch_bunnycdn_ipv6(headers, req_timeout))
         etag = resp.headers.get("ETag") or resp.headers.get("etag")
         return self._commit_dataset(
             provider_name,
@@ -401,21 +485,23 @@ class IntelligenceUpdater:
             new_version,
             etag,
             resp_source="official",
+            defer_save=_defer_save,
         )
 
     def update_all(self, force: bool = False) -> Dict[str, Any]:
-        """
-        Updates all registered providers that have dynamic endpoints.
-        """
+        """Updates all registered providers that have dynamic endpoints, persisting cache once."""
         results = {}
-        for name in PROVIDER_REGISTRY.keys():
-            results[name] = self.update_provider(name, force=force)
+        try:
+            for name in PROVIDER_REGISTRY.keys():
+                results[name] = self.update_provider(name, force=force, _defer_save=True)
+        finally:
+            self.db.save_to_cache()
         return results
 
     def refresh_on_startup(self, force: Optional[bool] = None) -> Dict[str, Any]:
         """
-        Smart startup refresh: checks dynamic feeds & reports +added / -dropped CIDRs
-        when server restarts, while honoring short cooldown to prevent restart-loop throttling.
+        Smart startup refresh: honors refresh_interval_hours (unless force=True)
+        and batches disk persistence into a single atomic cache write.
         """
         if not self.config.auto_refresh_on_startup and not force:
             return {"status": "disabled", "results": {}, "changed": [], "rejected": [], "unchanged": 0, "fallback": 0}
@@ -431,38 +517,41 @@ class IntelligenceUpdater:
         fallback = 0
         cooldown_skipped = 0
 
-        for name, meta in PROVIDER_REGISTRY.items():
-            use_bgp = not meta.source_url and getattr(meta, "supports_bgp_sync", False) and bool(meta.asns)
-            if not meta.source_url and not use_bgp:
-                continue
-            if meta.strategy in (DynamicSourceType.CNAME_HTTP_ONLY, DynamicSourceType.STATIC_FALLBACK):
-                continue
+        try:
+            for name, meta in PROVIDER_REGISTRY.items():
+                use_bgp = not meta.source_url and getattr(meta, "supports_bgp_sync", False) and bool(meta.asns)
+                if not meta.source_url and not use_bgp:
+                    continue
+                if meta.strategy in (DynamicSourceType.CNAME_HTTP_ONLY, DynamicSourceType.STATIC_FALLBACK):
+                    continue
 
-            ds = self.db.providers.get(name)
-            if not effective_force and cooldown_sec > 0 and ds and ds.last_checked:
-                try:
-                    last_dt = datetime.datetime.fromisoformat(ds.last_checked)
-                    if (now - last_dt).total_seconds() < cooldown_sec:
-                        cooldown_skipped += 1
-                        results[name] = {"status": "cached", "provider": name, "message": "Checked recently (startup cooldown)."}
-                        continue
-                except Exception:
-                    pass
+                ds = self.db.providers.get(name)
+                if not effective_force and ds and ds.last_checked:
+                    last_dt = _parse_iso_utc(ds.last_checked)
+                    if last_dt is not None:
+                        age_sec = (now - last_dt).total_seconds()
+                        interval_sec = max(cooldown_sec, int(meta.refresh_interval_hours * 3600))
+                        if age_sec < interval_sec:
+                            cooldown_skipped += 1
+                            results[name] = {"status": "cached", "provider": name, "message": "Feed is fresh."}
+                            continue
 
-            res = self.update_provider(name, force=True)
-            results[name] = res
-            st = res.get("status")
-            if st == "updated":
-                if res.get("added_count", 0) > 0 or res.get("removed_count", 0) > 0:
-                    changed.append(res)
-                else:
+                res = self.update_provider(name, force=effective_force, _defer_save=True)
+                results[name] = res
+                st = res.get("status")
+                if st == "updated":
+                    if res.get("added_count", 0) > 0 or res.get("removed_count", 0) > 0:
+                        changed.append(res)
+                    else:
+                        unchanged += 1
+                elif st in ("unchanged", "cached"):
                     unchanged += 1
-            elif st == "unchanged":
-                unchanged += 1
-            elif st == "rejected":
-                rejected.append(res)
-            elif st == "stale_fallback":
-                fallback += 1
+                elif st == "rejected":
+                    rejected.append(res)
+                elif st == "stale_fallback":
+                    fallback += 1
+        finally:
+            self.db.save_to_cache()
 
         return {
             "status": "completed",
@@ -481,48 +570,32 @@ class IntelligenceUpdater:
         try:
             data = resp.json()
         except Exception:
-            # Fallback to plain text line-by-line
             lines = [line.strip() for line in resp.text.splitlines() if line.strip() and not line.startswith("#")]
             return lines, None
 
         cidrs: List[str] = []
         version: Optional[str] = None
 
-        # 1. Cloudflare Official API
         if provider == "Cloudflare WAF":
-            # {"result": {"ipv4_cidrs": [...], "ipv6_cidrs": [...]}}
             res_obj = data.get("result", {})
             cidrs.extend(res_obj.get("ipv4_cidrs", []))
             cidrs.extend(res_obj.get("ipv6_cidrs", []))
 
-        # 2. AWS WAF / CloudFront & AWS EC2
         elif provider in ("AWS WAF", "AWS EC2 / Compute"):
             version = str(data.get("syncToken", ""))
             prefixes = data.get("prefixes", [])
             ipv6_prefixes = data.get("ipv6_prefixes", [])
-
             is_waf = (provider == "AWS WAF")
-            target_services = {"CLOUDFRONT", "GLOBALACCELERATOR"} if is_waf else {"EC2", "AMAZON"}
+            target_services = {"CLOUDFRONT", "GLOBALACCELERATOR"} if is_waf else {"EC2"}
 
             for p in prefixes:
-                srv = p.get("service", "").upper()
-                if is_waf:
-                    if srv in target_services:
-                        cidrs.append(p.get("ip_prefix", ""))
-                else:
-                    if srv == "EC2":
-                        cidrs.append(p.get("ip_prefix", ""))
+                if p.get("service", "").upper() in target_services:
+                    cidrs.append(p.get("ip_prefix", ""))
 
             for p in ipv6_prefixes:
-                srv = p.get("service", "").upper()
-                if is_waf:
-                    if srv in target_services:
-                        cidrs.append(p.get("ipv6_prefix", ""))
-                else:
-                    if srv == "EC2":
-                        cidrs.append(p.get("ipv6_prefix", ""))
+                if p.get("service", "").upper() in target_services:
+                    cidrs.append(p.get("ipv6_prefix", ""))
 
-        # 3. Google Cloud Armor (Global Anycast / Cloud Armor edge) & GCP Compute (Regional Origins)
         elif provider in ("Google Cloud Armor", "Google Cloud (GCP)"):
             prefixes = data.get("prefixes", [])
             has_scopes = any(isinstance(p, dict) and p.get("scope") for p in prefixes)
@@ -541,17 +614,14 @@ class IntelligenceUpdater:
                 if "ipv6Prefix" in p:
                     cidrs.append(p["ipv6Prefix"])
 
-        # 4. Fastly CDN
         elif provider == "Fastly CDN":
             cidrs.extend(data.get("addresses", []))
             cidrs.extend(data.get("ipv6_addresses", []))
 
-        # 5. BunnyCDN
         elif provider == "BunnyCDN":
             if isinstance(data, list):
                 cidrs.extend([str(item) for item in data if isinstance(item, str)])
 
-        # 6. Oracle Cloud (OCI)
         elif provider == "Oracle Cloud (OCI)":
             regions = data.get("regions", [])
             for r in regions:
@@ -560,7 +630,6 @@ class IntelligenceUpdater:
                     if c:
                         cidrs.append(c)
 
-        # 7. Microsoft Azure ServiceTags (Front Door / App Gateway WAF vs AzureCloud Origin)
         elif strategy == DynamicSourceType.SERVICE_TAG or provider in ("Microsoft Azure WAF", "Microsoft Azure"):
             if data.get("changeNumber") is not None:
                 version = str(data.get("changeNumber"))
@@ -590,7 +659,6 @@ class IntelligenceUpdater:
                     if not cidrs and regional_fallback:
                         cidrs.extend(regional_fallback)
 
-        # 8. Generic JSON array or object
         else:
             if isinstance(data, list):
                 cidrs.extend([str(x) for x in data if isinstance(x, str)])

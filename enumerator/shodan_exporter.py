@@ -34,24 +34,27 @@ def fetch_domain_apex_records(
     if not clean_domain:
         return []
 
-    res = dns.resolver.Resolver()
+    res = dns.resolver.Resolver(configure=False)
     res.timeout = timeout
     res.lifetime = timeout
 
-    # Use public resolvers if available
     try:
         from enumerator.dns_resolver import PUBLIC_RESOLVERS
-        # PUBLIC_RESOLVERS is a List[Dict[str, str]], build a provider→IP lookup map
-        resolver_map = {r["provider"].lower(): r["ip"] for r in PUBLIC_RESOLVERS}
-        if specific_resolver and specific_resolver.lower() in resolver_map:
-            res.nameservers = [resolver_map[specific_resolver.lower()]]
-        elif resolver_map:
-            res.nameservers = [
-                ip for name, ip in resolver_map.items()
-                if name in ("cloudflare", "google", "quad9")
-            ][:3] or [resolver_map[next(iter(resolver_map))]]
+        resolver_map: Dict[str, str] = {}
+        for r in PUBLIC_RESOLVERS:
+            key = "".join(ch for ch in r["provider"].lower() if ch.isalnum())
+            resolver_map.setdefault(key, r["ip"])  # Preserve Primary IPs (do not overwrite with Secondary)
+        spec_key = "".join(ch for ch in (specific_resolver or "").lower() if ch.isalnum())
+        if spec_key == "system":
+            res = dns.resolver.Resolver(configure=True)
+            res.timeout = timeout
+            res.lifetime = timeout
+        elif spec_key and spec_key in resolver_map:
+            res.nameservers = [resolver_map[spec_key]]
+        else:
+            res.nameservers = [resolver_map[k] for k in ("cloudflare", "google", "quad9") if k in resolver_map] or ["1.1.1.1", "8.8.8.8", "9.9.9.9"]
     except Exception:
-        pass
+        res.nameservers = ["1.1.1.1", "8.8.8.8", "9.9.9.9"]
 
     records: List[Dict[str, Any]] = []
     now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")
@@ -274,45 +277,50 @@ def export_shodan_format(
         if not host:
             continue
 
-        # Extract prefix (e.g. admin.dtdc.com -> admin, stores.ctbsplus.dtdc.com -> stores.ctbsplus)
+        # Extract prefix strictly scoped to clean_domain (never leak out-of-scope hosts)
         if host == clean_domain:
             prefix = ""
         elif host.endswith(f".{clean_domain}"):
             prefix = host[: -len(f".{clean_domain}")]
         else:
-            prefix = host
+            continue
 
         if prefix:
             subdomains_set.add(prefix)
 
-        # A / AAAA records
+        # A / AAAA records (validate IP type via ipaddress; avoid fabricated TTLs)
         ips = item.get("dns_ips") or item.get("ips") or ([item["primary_ip"]] if item.get("primary_ip") else [])
-        ttl = item.get("ttl") or (30 if prefix in ("www", "bangladesh", "canada", "kenya", "malaysia", "nepal", "srilanka", "uae", "uk", "usa") else 600)
+        raw_ttl = item.get("ttl")
+        opts = {"ttl": int(raw_ttl)} if raw_ttl else {}
 
         for ip in ips:
             ip_clean = str(ip).strip()
             if not ip_clean:
                 continue
-            is_v6 = ":" in ip_clean
-            rec_type = "AAAA" if is_v6 else "A"
+            try:
+                ip_obj = ipaddress.ip_address(ip_clean)
+            except ValueError:
+                continue
+            rec_type = "AAAA" if ip_obj.version == 6 else "A"
             all_data_records.append({
                 "subdomain": prefix,
                 "type": rec_type,
-                "options": {"ttl": int(ttl)} if ttl else {},
-                "value": ip_clean,
-                "last_seen": now_iso
+                "options": dict(opts),
+                "value": str(ip_obj),
+                "last_seen": now_iso,
             })
 
         # CNAME records
         cname = item.get("cname") or item.get("cname_target") or item.get("cname_record") or ""
         if cname:
-            cname_clean = str(cname).strip().rstrip(".")
+            cname_clean = str(cname).strip().lower().rstrip(".")
+            c_opts = {"ttl": int(item["cname_ttl"])} if item.get("cname_ttl") else {}
             all_data_records.append({
                 "subdomain": prefix,
                 "type": "CNAME",
-                "options": {"ttl": int(item.get("cname_ttl") or 3600)},
+                "options": c_opts,
                 "value": cname_clean,
-                "last_seen": now_iso
+                "last_seen": now_iso,
             })
 
     # Include _dmarc in subdomains list if present in data
